@@ -9,13 +9,6 @@
      object (gpstore_ws_<clientId>). This makes client data isolation,
      full export, full import and Clear-All-Data atomic and safe.
    - No cross-client data is ever shared or readable.
-
-   NOTE ON CLOUD SYNC:
-   This build ships a robust, fully-working localStorage persistence layer
-   so the app runs and is testable immediately and deploys to Vercel as a
-   static site. To enable true cross-device real-time sync, swap the
-   read/write calls in this file for a Supabase (or equivalent) adapter —
-   the data shape is identical. See docs/DEPLOYMENT.md.
    ============================================================ */
 (function (global) {
   "use strict";
@@ -36,22 +29,7 @@
       return fallback;
     }
   }
-  /* ---------- remote pause gate ----------
-     js/remote-status.js is the only authority on whether the application is
-     paused. While the server status is paused or not yet verified, every
-     persistence call is rejected so no business record can be created or
-     changed. Reads and all previously saved localStorage data are untouched;
-     nothing is deleted or reset. */
-  function assertWritable() {
-    const gate = global.RemoteStatus;
-    if (gate && typeof gate.isWriteBlocked === "function" && gate.isWriteBlocked()) {
-      const error = new Error("The application is paused by the administrator. Changes are temporarily disabled and no data was saved.");
-      error.code = "APP_PAUSED";
-      throw error;
-    }
-  }
   function writeRaw(key, value) {
-    assertWritable();
     localStorage.setItem(key, JSON.stringify(value));
   }
 
@@ -230,21 +208,18 @@
 
   function listColl(name) { return col(name).slice(); }
   function saveColl(name, arr) {
-    assertWritable();
     const ctx = currentContext();
     ctx.ws[name] = arr;
     saveWorkspace(ctx.client.id, ctx.ws);
   }
   function getRecord(name, id) { return col(name).find((r) => r.id === id) || null; }
   function insert(name, record) {
-    assertWritable();
     const arr = col(name);
     arr.push(record);
     persist();
     return record;
   }
   function update(name, id, patch) {
-    assertWritable();
     const arr = col(name);
     const idx = arr.findIndex((r) => r.id === id);
     if (idx === -1) return null;
@@ -253,7 +228,6 @@
     return arr[idx];
   }
   function remove(name, id) {
-    assertWritable();
     const arr = col(name);
     const idx = arr.findIndex((r) => r.id === id);
     if (idx === -1) return false;
@@ -262,7 +236,6 @@
     return true;
   }
   function persist() {
-    assertWritable();
     const ctx = currentContext();
     saveWorkspace(ctx.client.id, ctx.ws);
   }
@@ -454,7 +427,7 @@
   global.DB = {
     /* storage */
     ROOT, SCHEMA_VERSION,
-    readRaw, writeRaw, assertWritable,
+    readRaw, writeRaw,
     /* crypto */
     uid, hashPassword, makeSalt,
     /* clients */

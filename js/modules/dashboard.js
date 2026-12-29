@@ -123,7 +123,7 @@
           <h3>Everyday essentials, beautifully managed.</h3>
           <p>Track inventory, serve customers and understand your store at a glance.</p>
           <div class="dashboard-business-link">
-            <button type="button" class="dashboard-logo-button" data-business-logo title="Open Business Profile" aria-label="Open Business Profile">${business.logo ? `<img src="${Core.escapeHtml(business.logo)}" alt="Business logo">` : `<img src="assets/logo-mark.svg" alt="GroceryPOS">`}</button>
+            <button type="button" class="dashboard-logo-button" data-business-logo title="Open Business Profile" aria-label="Open Business Profile">${business.logo ? `<img src="${Core.escapeHtml(business.logo)}" alt="Business logo">` : UI.icon("store", 18)}</button>
             <div><b>${Core.escapeHtml(business.name || "My Grocery Store")}</b><button type="button" class="link-btn dashboard-profile-link" data-business-logo>Open Business Profile</button></div>
           </div>
         </div>

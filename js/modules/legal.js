@@ -19,7 +19,7 @@
         <header class="legal-header">
           <div class="legal-header-inner">
             <a href="${backRoute}" class="legal-brand" aria-label="GroceryPOS Home">
-              <img src="assets/logo-light.svg" alt="GroceryPOS" height="36" />
+              ${UI.icon("store", 28)}<span>GroceryPOS</span>
             </a>
             <div class="legal-nav">
               <a href="${otherRoute}" class="btn btn-ghost btn-sm">${otherLabel}</a>
