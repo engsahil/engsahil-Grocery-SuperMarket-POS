@@ -1,0 +1,19 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+
+# Generated output and dependencies
+dist/
+node_modules
+
+# Local development status file
+.dev/
+
+# QA artifacts and caches (kept out of source archives)
+_parts/
+__pycache__/
+*.pyc
+*.png
+*.csv
+*.zip

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 52" width="220" height="52" role="img" aria-label="GroceryPOS">
+  <defs>
+    <linearGradient id="gpDarkGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="4" width="44" height="44" rx="11" fill="url(#gpDarkGrad)"/>
+  <path d="M12 22h24l-3 16a3 3 0 0 1-2.9 2.4H17.9A3 3 0 0 1 15 38l-3-16z" fill="#ffffff"/>
+  <path d="M17 22l3.5-7h7l3.5 7" fill="none" stroke="#dbeafe" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="17.5" y="27.5" width="2.2" height="7" rx="1" fill="#1d4ed8"/>
+  <rect x="21.5" y="27.5" width="1.5" height="7" rx="0.7" fill="#3b82f6"/>
+  <rect x="25" y="27.5" width="2.8" height="7" rx="1" fill="#1d4ed8"/>
+  <rect x="29.5" y="27.5" width="1.5" height="7" rx="0.7" fill="#3b82f6"/>
+  <text x="58" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="22" font-weight="700" fill="#f8fafc" letter-spacing="-0.4">Grocery<tspan fill="#60a5fa">POS</tspan></text>
+  <text x="59" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5" font-weight="600" fill="#94a3b8" letter-spacing="1.2">RETAIL MANAGEMENT</text>
+</svg>
