@@ -1,6 +1,6 @@
 # GroceryPOS deployment and operations guide
 
-GroceryPOS v1.1.0 is a static, offline-first web application. It has no database server, CDN, or third-party runtime dependency. The browser stores each business workspace in `localStorage`; the only server-side state is an optional remote pause/resume flag served by two lightweight Vercel functions in `api/`.
+GroceryPOS v1.1.0 is a static, offline-first web application. It has no backend, database, API, or third-party runtime dependency. The browser stores each business workspace in `localStorage` and requires no external service.
 
 ## 1. Choose a deployment method
 
@@ -24,18 +24,17 @@ With Node.js 18 or newer, run:
 npm run build
 ```
 
-The build uses only Node built-in modules. It copies `index.html`, `admin.html`, `css/`, `js/`, `docs/`, and `README.md` to `dist/`, checks every local asset referenced by both HTML pages, and writes a file manifest. QA screenshots, backups, CSV exports, caches, dependencies, and temporary files are not build inputs.
+The build uses only Node built-in modules. It copies `index.html`, `css/`, `js/`, and `docs/` to `dist/`, checks every local asset referenced by `index.html`, and writes a file manifest. QA screenshots, backups, CSV exports, caches, dependencies, and temporary files are not build inputs.
 
 ### Static hosting and Vercel
 
-Upload the contents of `dist/` to a static HTTPS host. For Vercel, the included `vercel.json` runs `npm run build` and publishes `dist/`, and the `api/` folder in the project root is deployed automatically as serverless functions for remote pause/resume. The source folder can also be uploaded directly to hosts that serve static files without a build step — in that case pause/resume is unavailable and clients show a clear local-only banner.
+Upload the contents of `dist/` to a static HTTPS host. For Vercel, the included `vercel.json` runs `npm run build` and publishes `dist/`. The source folder can also be uploaded directly to hosts that serve static files without a build step.
 
 A typical production structure is:
 
 ```text
 your-site/
   index.html
-  README.md
   build-manifest.json
   css/styles.css
   js/...
@@ -43,27 +42,6 @@ your-site/
 ```
 
 If the app is hosted under a subpath, keep all relative asset paths and serve the whole folder at that subpath. Avoid changing the document's origin after users have created data: browser storage is isolated by protocol, host, and port.
-
-### Remote pause / resume (one-time setup)
-
-The deployed app exposes `GET /api/status` and a token-protected
-`POST /api/admin/status`, and adds a control panel at `/admin.html`.
-Complete these steps once:
-
-1. Attach **Vercel KV / Upstash for Redis** to the project (one key is used).
-   The integration supplies `KV_REST_API_URL` and `KV_REST_API_TOKEN`
-   (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` also work).
-2. Add `REMOTE_STATUS_ADMIN_TOKEN` with a long random value
-   (`openssl rand -hex 32`) in Project → Settings → Environment Variables.
-3. Redeploy once to load the variables.
-
-After that, pause and resume from `https://<your-deployment>/admin.html`.
-Status changes are stored in Redis, so they take effect immediately for every
-open browser and survive deployments. **Environment variables are never the
-live switch** — changing them would require a redeploy.
-
-Full details, API reference, network-failure behaviour and troubleshooting:
-[`REMOTE-STATUS.md`](REMOTE-STATUS.md).
 
 ## 2. First setup
 
@@ -122,11 +100,11 @@ The application supports a local administrator account and staff employee profil
 This is local account management, not a server identity system:
 
 - Accounts and sessions are available only in the browser where they were created.
-- There is no email delivery, identity provider, remote password reset, or cloud synchronization.
+- There is no email delivery, identity provider, password reset service, or cloud synchronization.
 - Password recovery requires the current password. It does not claim to verify email ownership.
 - A staff member must not share a device or browser profile with another user if separate audit identity matters.
 
-For a real multi-device or multi-user deployment, a server-backed identity and database layer must be added; changing only the hosting provider will not provide that.
+This version is intended for browser-local, single-device use; it does not synchronize accounts or data between devices.
 
 ## 6. Payments, cash, and accounting
 
@@ -157,9 +135,8 @@ Before using the app for a live store:
 4. Export backups regularly and test restoring one in a separate browser profile.
 5. Keep the browser and operating system updated.
 6. Do not store sensitive credentials in exported backups, environment files, or source archives.
-7. Keep `REMOTE_STATUS_ADMIN_TOKEN` server-side only, use a long random value, and rotate it if it is ever exposed. The control panel keeps it in the tab's session storage only.
-8. Test a small set of sales, payments, returns, and reports before processing a full day.
-9. For production accounting or multi-user access, add appropriate server-side controls and database infrastructure.
+7. Test a small set of sales, payments, returns, and reports before processing a full day.
+8. Keep backups and device security up to date for this browser-local deployment.
 
 ## 9. Version
 

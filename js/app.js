@@ -202,7 +202,7 @@
 
   function businessLogoHtml(size) {
     const logo = DB.currentContext() && DB.currentContext().ws.settings.business.logo;
-    return logo ? `<img src="${Core.escapeHtml(logo)}" alt="Business logo">` : `<img src="assets/logo-mark.svg" alt="GroceryPOS" width="${size || 20}" height="${size || 20}">`;
+    return logo ? `<img src="${Core.escapeHtml(logo)}" alt="Business logo">` : UI.icon("store", size || 20);
   }
 
   function refreshBusinessLogos() {
@@ -373,21 +373,17 @@
     appEl.className = "";
     appEl.innerHTML = `
       <div class="auth-wrap">
-        <div class="auth-brand auth-brand-visual">
-          <div class="logo">
-            <img src="assets/logo-dark.svg" alt="GroceryPOS" class="auth-logo-img" />
-          </div>
-          <div class="auth-illustration-wrap">
-            <img src="assets/login-illustration.svg" alt="Grocery and supermarket billing counter, shelves, shopping cart, and POS terminal" class="auth-illustration" />
+        <div class="auth-brand">
+          <div class="logo"><div class="mark">${UI.icon("store", 20)}</div> GroceryPOS</div>
+          <div class="hero">
+            <h1>Grocery Store &amp; Supermarket POS</h1>
+            <p>Simple, fast and self-contained point-of-sale software.</p>
           </div>
           <div class="foot">GroceryPOS v1.1.0 &middot; Retail Management</div>
         </div>
         <div class="auth-form-side">
           <div class="auth-form-stack">
             <form class="auth-card" id="loginForm">
-              <div class="auth-card-logo">
-                <img src="assets/logo-light.svg" alt="GroceryPOS" height="34" />
-              </div>
               <h2>Sign in</h2>
               <div class="sub">${hasClients ? "Use your owner or staff username." : "Welcome — create your store to get started."}</div>
               <div class="field">
