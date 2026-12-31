@@ -101,10 +101,12 @@
       if (!v) return;
       const amount = Core.num(v.amount);
       if (amount <= 0) { UI.toast("Enter an amount greater than zero.", "warning"); return; }
-      const shift = ensureShift(type === "opening" ? amount : 0);
-      const ref = DB.nextRef("CSH", "cash", "ref");
-      DB.insert("cash", { id: DB.uid("cash"), type, amount, note: v.note, ref, shiftId: shift.id, date: new Date().toISOString(), by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
-      DB.logActivity("cash", title + " " + Core.money(amount));
+      await DB.transaction(() => {
+        const shift = ensureShift(type === "opening" ? amount : 0);
+        const ref = DB.nextRef("CSH", "cash", "ref");
+        DB.insert("cash", { id: DB.uid("cash"), type, amount, note: v.note, ref, shiftId: shift.id, date: new Date().toISOString(), by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+        DB.logActivity("cash", title + " " + Core.money(amount));
+      }, { intent: "cash" });
       UI.toast(title + " recorded.", "success"); draw();
     }
 
@@ -113,21 +115,24 @@
       const expected = t.position;
       const user = global.Auth.currentUser();
       let shift = DB.listColl("shifts").find((s) => !s.closedAt && s.cashier === user.name);
-      if (!shift) shift = ensureShift(0);
+      if (!shift) shift = { id: DB.uid("shift"), cashier: user.name, openedAt: new Date().toISOString(), opening: 0 };
       const m = UI.modal({ title: "Shift Reconciliation", wide: false,
         body: `<div class="kpi-row"><div class="kpi"><div class="k-label">Expected</div><div class="k-val">${Core.money(expected)}</div></div></div>
           <div class="field"><label>Actual Cash Counted</label><input class="input" type="number" step="0.01" min="0" id="actualCash" placeholder="${expected.toFixed(2)}"></div>
           <div class="field"><label>Notes</label><input class="input" id="closeNote" placeholder="Optional"></div>`,
         foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="closeShift">${UI.icon("check",15)} Close Shift</button>` });
-      m.body.querySelector("#closeShift").onclick = () => {
+      m.body.querySelector("#closeShift").onclick = async () => {
         const raw = m.body.querySelector("#actualCash").value;
         if (raw === "") { UI.toast("Enter the actual counted cash.", "warning"); return; }
         const actual = Core.num(raw);
         if (actual < 0) { UI.toast("Actual cash cannot be negative.", "warning"); return; }
         const diff = actual - expected;
-        DB.update("shifts", shift.id, { closedAt: new Date().toISOString(), expected, actual, difference: diff, note: m.body.querySelector("#closeNote").value });
-        DB.logActivity("cash", "Shift closed — expected " + Core.money(expected) + ", actual " + Core.money(actual) + ", difference " + Core.money(diff));
-        if (Math.abs(diff) > 0.01) UI.notify("system", "Cash Variance", "Shift closed with variance " + Core.money(diff), "cash");
+        await DB.transaction(() => {
+          if (DB.getRecord("shifts", shift.id)) DB.update("shifts", shift.id, { closedAt: new Date().toISOString(), expected, actual, difference: diff, note: m.body.querySelector("#closeNote").value });
+          else DB.insert("shifts", { ...shift, closedAt: new Date().toISOString(), expected, actual, difference: diff, note: m.body.querySelector("#closeNote").value });
+          DB.logActivity("cash", "Shift closed — expected " + Core.money(expected) + ", actual " + Core.money(actual) + ", difference " + Core.money(diff));
+          if (Math.abs(diff) > 0.01) UI.notify("system", "Cash Variance", "Shift closed with variance " + Core.money(diff), "cash");
+        }, { intent: "cash" });
         UI.toast("Shift closed. Difference: " + Core.money(diff), "success"); m.close(); draw();
       };
     }

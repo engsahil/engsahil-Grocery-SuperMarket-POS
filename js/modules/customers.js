@@ -38,7 +38,6 @@
   }
 
   function openLedger(custId) {
-    Core.recalcCustomer(custId);
     const c = DB.getRecord("customers", custId); if (!c) return;
     const sales = DB.listColl("sales").filter((s) => s.customerId === custId).sort((a, b) => new Date(b.date) - new Date(a.date));
     const payins = DB.listColl("cash").filter((x) => x.type === "customer_pay" && x.ref2 === custId);
@@ -68,18 +67,20 @@
     const amt = Core.num(v.amount);
     if (amt <= 0) { UI.toast("Enter an amount greater than zero.", "warning"); return; }
     if (amt > outstanding + 0.001) { UI.toast("Payment cannot exceed the customer's outstanding balance.", "warning"); return; }
-    const ref = DB.nextRef("CPAY", "cash", "ref"), now = new Date().toISOString();
-    DB.insert("cash", { id: DB.uid("cash"), type: "customer_pay", amount: amt, method: v.method, note: "Payment from " + c.name, ref, ref2: c.id, date: now, by: global.Auth.currentUser().name, createdAt: now });
-    let remaining = amt;
-    const sales = DB.listColl("sales").filter((s) => s.customerId === c.id && (s.status === "completed" || s.status === "credit") && Core.saleBalance(s) > 0).sort((a, b) => new Date(a.date) - new Date(b.date));
-    for (const s of sales) {
-      if (remaining <= 0) break;
-      const pay = Math.min(remaining, Core.saleBalance(s));
-      DB.update("sales", s.id, { paid: Core.num(s.paid) + pay });
-      Core.refreshSale(s.id);
-      remaining = Core.round2(remaining - pay);
-    }
-    Core.recalcCustomer(c.id);
+    await DB.transaction(() => {
+      const ref = DB.nextRef("CPAY", "cash", "ref"), now = new Date().toISOString();
+      DB.insert("cash", { id: DB.uid("cash"), type: "customer_pay", amount: amt, method: v.method, note: "Payment from " + c.name, ref, ref2: c.id, date: now, by: global.Auth.currentUser().name, createdAt: now });
+      let remaining = amt;
+      const sales = DB.listColl("sales").filter((s) => s.customerId === c.id && (s.status === "completed" || s.status === "credit") && Core.saleBalance(s) > 0).sort((a, b) => new Date(a.date) - new Date(b.date));
+      for (const s of sales) {
+        if (remaining <= 0) break;
+        const pay = Math.min(remaining, Core.saleBalance(s));
+        DB.update("sales", s.id, { paid: Core.num(s.paid) + pay });
+        Core.refreshSale(s.id);
+        remaining = Core.round2(remaining - pay);
+      }
+      Core.recalcCustomer(c.id);
+    }, { intent: "customer_payment" });
     UI.toast("Payment recorded.", "success");
     ledgerModal.close(); openLedger(c.id);
   }

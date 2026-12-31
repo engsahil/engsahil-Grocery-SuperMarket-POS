@@ -7,7 +7,7 @@
   "use strict";
   const DB = global.DB, Core = global.Core, UI = global.UI;
 
-  let state = { cart: [], customer: null, search: "", category: "all", held: [], processing: false };
+  let state = { cart: [], customer: null, search: "", category: "all", held: [], processing: false, resumingSaleId: null };
 
   function prodImg(p, cls) {
     if (p && p.image) return `<div class="${cls}"><img src="${p.image}" alt=""></div>`;
@@ -206,7 +206,7 @@
         payments.push({ method, amount: amt });
         m.close(); draw();
       };
-      m.body.querySelector("#pmDone").onclick = () => {
+      m.body.querySelector("#pmDone").onclick = async () => {
         const creditBox = m.body.querySelector("#pmCredit");
         const wantsCredit = !!(customer && creditBox && creditBox.checked && remaining > 0.01);
         const paid = payments.reduce((s, p) => s + p.amount, 0);
@@ -220,75 +220,43 @@
           const existing = Core.customerBalance(customer.id);
           if (limit <= 0 || existing + left > limit + 0.001) { UI.toast("This sale exceeds the customer's available credit limit.", "warning"); return; }
         }
-        completeSale(payments, left, wantsCredit);
-        m.close();
+        const completed = await completeSale(payments);
+        if (completed) m.close();
       };
     }
     draw();
   }
 
-  function completeSale(payments, remaining, credit) {
-    if (state.processing) return; state.processing = true;
+  async function completeSale(payments) {
+    if (state.processing) return;
+    state.processing = true;
     try {
-      const c = recompute();
-      const ctx = DB.currentContext();
-      const allowNeg = ctx.ws.settings.inventory.allowNegative;
-      const taxInclusive = ctx.ws.settings.tax.inclusive;
-      const taxEnabled = ctx.ws.settings.tax.enabled;
-      // stock availability re-check
-      for (const it of state.cart) {
-        const p = DB.getRecord("products", it.productId);
-        if (!p) { UI.toast("A product in the cart no longer exists. Sale cancelled.", "error"); state.processing = false; return; }
-        if (!allowNeg && Core.num(it.qty) > Core.num(p.stock)) {
-          UI.toast("Insufficient stock for " + it.name + ". Sale cancelled.", "error"); state.processing = false; return;
-        }
-      }
-      const paid = payments.reduce((s, p) => s + Core.num(p.amount), 0);
-      const balance = Math.max(0, c.net - paid);
-      const method = balance > 0.001 ? (paid > 0.001 ? "split" : "credit") : (payments.length > 1 ? "split" : (payments[0] ? payments[0].method : "cash"));
-      const ref = DB.nextRef("INV", "sales", "ref");
-      const sale = {
-        id: DB.uid("sale"), ref, date: new Date().toISOString(),
+      // The server owns prices, tax, stock, references, ledger entries and
+      // credit checks. The browser sends only the cart and payment input.
+      const result = await DB.completeSale({
+        baseRevision: DB.currentContext().revision,
         customerId: state.customer ? state.customer.id : null,
-        customerName: state.customer ? state.customer.name : "Walk-in",
-        items: state.cart.map((it) => ({
-          productId: it.productId, name: it.name, sku: it.sku, barcode: it.barcode, unit: it.unit,
-          qty: Core.num(it.qty), price: it.basePrice * (it.unitFactor || 1), cost: it.cost,
-          discountPct: it.discountPct, discountFixed: it.discountFixed,
-          taxRate: it.taxRate, total: lineTotal(it),
+        items: state.cart.map((item) => ({
+          productId: item.productId, variant: item.variant || null, qty: Core.num(item.qty),
+          discountPct: Core.num(item.discountPct), discountFixed: Core.num(item.discountFixed),
         })),
-        subtotal: c.sub, tax: taxEnabled ? c.tax : 0, total: c.net, taxInclusive, taxEnabled,
-        paid, balance, returnedAmount: 0, refundedAmount: 0, creditApplied: 0,
-        paymentMethod: method, payments,
-        type: balance > 0.001 ? "credit" : "sale", status: "completed",
-        cashier: global.Auth.currentUser().name, note: "", createdAt: new Date().toISOString(),
-      };
-      // deduct stock + movements
-      state.cart.forEach((it) => {
-        const p = DB.getRecord("products", it.productId);
-        const newStock = Core.num(p.stock) - Core.num(it.qty);
-        DB.update("products", p.id, { stock: allowNeg ? newStock : Math.max(0, newStock) });
-        DB.insert("stockMovements", {
-          id: DB.uid("sm"), date: sale.date, productId: p.id, productName: p.name,
-          type: "sale", qty: -Core.num(it.qty), reason: "Sale " + ref, ref, by: sale.cashier, createdAt: sale.date,
-        });
+        payments: payments.map((payment) => ({ method: payment.method, amount: Core.num(payment.amount) })),
+        resumingSaleId: state.resumingSaleId,
+        note: "",
       });
-      DB.insert("sales", sale);
-      // cash drawer record for cash portion
-      payments.filter((p) => p.method === "cash").forEach((p) =>
-        DB.insert("cash", { id: DB.uid("cash"), type: "sale", amount: p.amount, method: "cash", saleId: sale.id, ref, note: "Sale " + ref, date: sale.date, by: sale.cashier, createdAt: sale.date }));
-      // customer ledger
-      if (state.customer) Core.recalcCustomer(state.customer.id);
-      DB.logActivity("sale", "Sale " + ref + " completed — " + Core.money(sale.total));
-      if (sale.balance > 0) DB.notify("customerDue", "Credit Sale Recorded", ref + " has outstanding " + Core.money(sale.balance), "customers");
-      state.cart = []; state.customer = null; state.processing = false;
+      const sale = result.sale;
+      state.cart = []; state.customer = null; state.resumingSaleId = null;
       showReceipt(sale);
       renderCart(); updateCustomerChip();
       global.App.refreshNav && global.App.refreshNav();
-      UI.toast("Sale " + ref + " completed.", "success");
-    } catch (e) {
-      console.error(e); state.processing = false; UI.toast("Sale failed: " + e.message, "error");
-    }
+      UI.toast("Sale " + sale.ref + " completed.", "success");
+      return true;
+    } catch (error) {
+      console.error(error);
+      if (error.network || error.status >= 500) DB.lock(error.message, false);
+      else UI.toast("Sale failed: " + error.message, "error");
+      return false;
+    } finally { state.processing = false; }
   }
 
   function showReceipt(sale) {
@@ -324,20 +292,25 @@
     m.body.querySelector("#printBtn").onclick = () => window.print();
   }
 
-  function holdSale() {
-    if (!state.cart.length) return;
-    const c = recompute();
-    const ref = DB.nextRef("HOLD", "sales", "ref");
-    DB.insert("sales", {
-      id: DB.uid("sale"), ref, date: new Date().toISOString(),
-      customerId: state.customer ? state.customer.id : null, customerName: state.customer ? state.customer.name : "Walk-in",
-      items: state.cart.map((it) => ({ productId: it.productId, name: it.name, sku: it.sku, barcode: it.barcode, unit: it.unit, qty: Core.num(it.qty), price: it.basePrice, cost: it.cost, taxRate: it.taxRate, discountPct: it.discountPct, discountFixed: it.discountFixed, total: lineTotal(it) })),
-      subtotal: c.sub, tax: c.tax, total: c.net, taxInclusive: DB.currentContext().ws.settings.tax.inclusive, taxEnabled: DB.currentContext().ws.settings.tax.enabled,
-      paid: 0, balance: c.net, returnedAmount: 0, refundedAmount: 0, creditApplied: 0,
-      paymentMethod: "hold", payments: [], type: "hold", status: "held", cashier: global.Auth.currentUser().name,
-    });
-    state.cart = []; state.customer = null;
-    UI.toast("Sale held as " + ref, "success"); renderCart(); updateCustomerChip();
+  async function holdSale() {
+    if (!state.cart.length || state.processing) return;
+    state.processing = true;
+    try {
+      const result = await DB.holdSale({
+        baseRevision: DB.currentContext().revision,
+        customerId: state.customer ? state.customer.id : null,
+        items: state.cart.map((item) => ({
+          productId: item.productId, variant: item.variant || null, qty: Core.num(item.qty),
+          discountPct: Core.num(item.discountPct), discountFixed: Core.num(item.discountFixed),
+        })),
+        resumingSaleId: state.resumingSaleId,
+      });
+      state.cart = []; state.customer = null; state.resumingSaleId = null;
+      UI.toast("Sale held as " + result.sale.ref, "success"); renderCart(); updateCustomerChip();
+    } catch (error) {
+      if (error.network || error.status >= 500) DB.lock(error.message, false);
+      else UI.toast("Could not hold sale: " + error.message, "error");
+    } finally { state.processing = false; }
   }
 
   function resumeHeld() {
@@ -348,23 +321,23 @@
         <div class="n-ic pill amber">${UI.icon("hold",16)}</div>
         <div style="flex:1"><div class="n-title">${s.ref}</div><div class="n-desc">${Core.dateTime(s.date)} · ${s.items.length} items · ${Core.money(s.total)}</div></div>
       </div>`).join("")}</div>` });
-    m.body.querySelectorAll("[data-id]").forEach((e) => e.onclick = () => {
+    m.body.querySelectorAll("[data-id]").forEach((e) => e.onclick = async () => {
       const s = DB.getRecord("sales", e.dataset.id);
-      state.cart = s.items.map((it) => ({
+      const cart = s.items.map((it) => ({
         key: it.productId + (it.variant ? ":" + it.variant : ""),
-        productId: it.productId, name: it.name, sku: it.sku, barcode: it.barcode, unit: it.unit,
+        productId: it.productId, variant: it.variant || null, name: it.name, sku: it.sku, barcode: it.barcode, unit: it.unit,
         basePrice: Core.num(it.price), cost: Core.num(it.cost), taxRate: it.taxRate,
         qty: Core.num(it.qty), discountPct: it.discountPct || 0, discountFixed: it.discountFixed || 0,
       }));
-      state.customer = s.customerId ? DB.getRecord("customers", s.customerId) : null;
-      DB.remove("sales", s.id);
-      m.close(); renderCart(); updateCustomerChip(); UI.toast("Resumed " + s.ref, "success");
+      const customer = s.customerId ? DB.getRecord("customers", s.customerId) : null;
+      state.cart = cart; state.customer = customer; state.resumingSaleId = s.id;
+      m.close(); renderCart(); updateCustomerChip(); UI.toast("Resumed " + s.ref + ". Checkout will replace the held sale.", "info");
     });
   }
 
   function render(root) {
     if (!global.Auth.can("pos.use")) { root.innerHTML = UI.emptyState("Access restricted", "Your role cannot use the Point of Sale.", "shield"); return; }
-    state.held = DB.listColl("sales").filter((s) => s.status === "held");
+    state.held = DB.listColl("sales").filter((s) => s.status === "held" && s.id !== state.resumingSaleId);
     const query = new URLSearchParams(location.hash.split("?")[1] || "");
     state.search = query.get("q") || "";
     const cats = DB.listColl("categories");
@@ -437,6 +410,10 @@
     updateCustomerChip();
     renderCart();
   }
+
+  global.addEventListener("grocerypos:lock", () => {
+    state.cart = []; state.customer = null; state.resumingSaleId = null; state.processing = false;
+  });
 
   global.App.register({ id: "pos", title: "Point of Sale", icon: "pos", roles: ["pos.use"], render });
 })(window);

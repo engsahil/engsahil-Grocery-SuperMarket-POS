@@ -47,17 +47,13 @@
       </div>`;
 
     root.querySelector("#profileLogout").onclick = () => global.Auth.logout();
-    root.querySelector("#saveProfile").onclick = () => {
+    root.querySelector("#saveProfile").onclick = async () => {
       const name = root.querySelector("#profileName").value.trim();
       if (!name) { UI.toast("Name is required.", "warning"); return; }
-      if (user.isOwner) {
-        DB.updateClient(user.clientId, { ownerName: name });
-      } else {
-        DB.update("employees", user.id, { name, phone: root.querySelector("#profilePhone") ? root.querySelector("#profilePhone").value.trim() : employee.phone });
-      }
-      user.name = name;
-      const current = DB.currentContext(); if (current && current.user) current.user.name = name;
-      DB.persist(); UI.toast("Profile saved.", "success"); render(root);
+      try {
+        await DB.updateProfile(user.isOwner ? { ownerName: name } : { name, phone: root.querySelector("#profilePhone") ? root.querySelector("#profilePhone").value.trim() : employee.phone });
+        UI.toast("Profile saved.", "success"); render(root);
+      } catch (error) { UI.toast(error.message, "error"); }
     };
     root.querySelector("#changePassword").onclick = async () => {
       const current = root.querySelector("#currentPassword").value;
@@ -65,9 +61,7 @@
       const confirm = root.querySelector("#confirmPassword").value;
       if (next.length < 6) { UI.toast("New password must be at least 6 characters.", "warning"); return; }
       if (next !== confirm) { UI.toast("New passwords do not match.", "warning"); return; }
-      const verified = await global.Auth.authenticate(user.username, current);
-      if (!verified || verified.id !== user.id || verified.clientId !== user.clientId) { UI.toast("Current password is incorrect.", "error"); return; }
-      await global.Auth.setPassword(next);
+      await global.Auth.setPassword(current, next);
       root.querySelector("#currentPassword").value = ""; root.querySelector("#newPassword").value = ""; root.querySelector("#confirmPassword").value = "";
       UI.toast("Password updated.", "success");
     };

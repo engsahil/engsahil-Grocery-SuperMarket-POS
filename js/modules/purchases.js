@@ -100,7 +100,7 @@
         renderItems();
       };
       renderItems();
-      m.body.querySelector("#poSave").onclick = () => {
+      m.body.querySelector("#poSave").onclick = async () => {
         if (!items.length) { UI.toast("Add at least one product.", "warning"); return; }
         const ref = DB.nextRef("PO", "purchases", "ref");
         const total = items.reduce((s,it)=>s+it.cost*it.qty,0);
@@ -110,9 +110,11 @@
           items: items.map((it)=>({ productId: it.productId, name: it.name, cost: it.cost, qty: Core.num(it.qty), received: 0 })),
           total, paid: 0, balance: total, status: "ordered", by: global.Auth.currentUser().name, createdAt: new Date().toISOString(),
         };
-        DB.insert("purchases", po);
-        DB.logActivity("purchase", "Purchase order " + ref + " created for " + supplierName(po.supplierId));
-        UI.notify("purchase", "Purchase Order Created", ref + " — " + supplierName(po.supplierId), "purchases");
+        await DB.transaction(() => {
+          DB.insert("purchases", po);
+          DB.logActivity("purchase", "Purchase order " + ref + " created for " + supplierName(po.supplierId));
+          UI.notify("purchase", "Purchase Order Created", ref + " — " + supplierName(po.supplierId), "purchases");
+        }, { intent: "purchase_order" });
         UI.toast("Purchase order saved.", "success"); m.close(); draw();
       };
     }
@@ -125,7 +127,7 @@
           <div class="table-wrap"><table class="tbl"><thead><tr><th>Product</th><th class="t-right">Ordered</th><th class="t-right">Already Received</th><th class="t-right">Receive Now</th></tr></thead>
           <tbody>${toReceive.map((it,i)=>`<tr><td>${Core.escapeHtml(it.name)}</td><td class="t-right">${it.qty}</td><td class="t-right">${Core.num(it.received)}</td><td class="t-right"><input class="input" type="number" step="0.01" min="0" value="${Math.max(0,Core.num(it.qty)-Core.num(it.received))}" data-r="${i}" style="width:90px;display:inline-block"></td></tr>`).join("")}</tbody></table></div>`,
         foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="recvSave">${UI.icon("package",15)} Receive & Add Stock</button>` });
-      m.body.querySelector("#recvSave").onclick = () => {
+      m.body.querySelector("#recvSave").onclick = async () => {
         const quantities = Array.from(m.body.querySelectorAll("[data-r]")).map((inp) => Core.num(inp.value));
         for (let i = 0; i < quantities.length; i++) {
           const remaining = Math.max(0, Core.num(po.items[i].qty) - Core.num(po.items[i].received));
@@ -133,17 +135,19 @@
           if (quantities[i] > 0 && !DB.getRecord("products", po.items[i].productId)) { UI.toast("A product in this order no longer exists.", "error"); return; }
         }
         if (!quantities.some((q) => q > 0)) { UI.toast("Enter at least one quantity to receive.", "warning"); return; }
-        quantities.forEach((q, i) => {
-          if (q <= 0) return;
-          const p = DB.getRecord("products", po.items[i].productId);
-          DB.update("products", p.id, { stock: Core.num(p.stock) + q });
-          DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: p.id, productName: p.name, type: "purchase", qty: q, reason: "Receive " + po.ref, ref: po.ref, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
-        });
-        const items = po.items.map((it, i) => Object.assign({}, it, { received: Core.num(it.received) + quantities[i] }));
-        const allRecv = items.every((it) => Core.num(it.received) >= Core.num(it.qty));
-        DB.update("purchases", po.id, { items, status: allRecv ? "received" : "partial" });
-        DB.logActivity("purchase", "Received goods for " + po.ref);
-        UI.notify("purchase", "Goods Received", po.ref + " stock added to inventory", "purchases");
+        await DB.transaction(() => {
+          quantities.forEach((q, i) => {
+            if (q <= 0) return;
+            const p = DB.getRecord("products", po.items[i].productId);
+            DB.update("products", p.id, { stock: Core.num(p.stock) + q });
+            DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: p.id, productName: p.name, type: "purchase", qty: q, reason: "Receive " + po.ref, ref: po.ref, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+          });
+          const items = po.items.map((it, i) => Object.assign({}, it, { received: Core.num(it.received) + quantities[i] }));
+          const allRecv = items.every((it) => Core.num(it.received) >= Core.num(it.qty));
+          DB.update("purchases", po.id, { items, status: allRecv ? "received" : "partial" });
+          DB.logActivity("purchase", "Received goods for " + po.ref);
+          UI.notify("purchase", "Goods Received", po.ref + " stock added to inventory", "purchases");
+        }, { intent: "purchase_receive" });
         UI.toast("Stock updated.", "success"); m.close(); draw();
       };
     }
@@ -159,13 +163,15 @@
       const a = Core.num(v.amount);
       if (a <= 0) { UI.toast("Enter a payment greater than zero.", "warning"); return; }
       if (a > balance + 0.001) { UI.toast("Payment cannot exceed the purchase balance.", "warning"); return; }
-      const ref = DB.nextRef("PAY", "cash", "ref"), now = new Date().toISOString();
-      DB.insert("cash", { id: DB.uid("cash"), type: "supplier_pay", amount: a, method: v.method, purchaseId: po.id, note: "Payment " + po.ref, ref, ref2: po.supplierId, date: now, by: global.Auth.currentUser().name, createdAt: now });
-      const paid = Core.num(po.paid) + a;
-      DB.update("purchases", po.id, { paid, balance: Math.max(0, Core.num(po.total) - paid - Core.num(po.returnedAmount)) });
-      DB.listColl("suppliers").forEach((s) => Core.recalcSupplier(s.id));
-      UI.notify("supplierDue", "Payment Recorded", po.ref + " paid " + Core.money(a), "suppliers");
-      DB.logActivity("purchase", "Supplier payment " + Core.money(a) + " toward " + po.ref + " via " + v.method);
+      await DB.transaction(() => {
+        const ref = DB.nextRef("PAY", "cash", "ref"), now = new Date().toISOString();
+        DB.insert("cash", { id: DB.uid("cash"), type: "supplier_pay", amount: a, method: v.method, purchaseId: po.id, note: "Payment " + po.ref, ref, ref2: po.supplierId, date: now, by: global.Auth.currentUser().name, createdAt: now });
+        const paid = Core.num(po.paid) + a;
+        DB.update("purchases", po.id, { paid, balance: Math.max(0, Core.num(po.total) - paid - Core.num(po.returnedAmount)) });
+        DB.listColl("suppliers").forEach((s) => Core.recalcSupplier(s.id));
+        UI.notify("supplierDue", "Payment Recorded", po.ref + " paid " + Core.money(a), "suppliers");
+        DB.logActivity("purchase", "Supplier payment " + Core.money(a) + " toward " + po.ref + " via " + v.method);
+      }, { intent: "supplier_payment" });
       UI.toast("Payment recorded.", "success"); draw();
     }
 

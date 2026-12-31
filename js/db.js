@@ -1,136 +1,208 @@
 /* ============================================================
-   db.js — Persistence, Authentication & Workspace Management
+   db.js — Server-authoritative persistence & transaction facade
    ------------------------------------------------------------
-   Architecture (client-isolated, per-workspace model):
-   - Each "client" = one business account with its own secure login.
-   - Authentication uses PBKDF2 password hashing (Web Crypto) with a
-     per-account random salt. Plaintext passwords are never stored.
-   - Every business record lives inside a SINGLE namespaced workspace
-     object (gpstore_ws_<clientId>). This makes client data isolation,
-     full export, full import and Clear-All-Data atomic and safe.
-   - No cross-client data is ever shared or readable.
+   There is deliberately no IndexedDB, localStorage, sessionStorage,
+   Service Worker, or offline queue in this application. The only
+   persistent identity is an HttpOnly cookie issued by the server.
+   Business data exists in memory only after an authorized response.
    ============================================================ */
 (function (global) {
   "use strict";
 
-  const ROOT = "gpstore_v1";
-  const CLIENTS_KEY = ROOT + "_clients";
-  const SESSION_KEY = ROOT + "_session";
-  const WS_PREFIX = ROOT + "_ws_";
+  const API_TIMEOUT = 8000;
+  const HEARTBEAT_MS = 15000;
   const SCHEMA_VERSION = 1;
+  let CURRENT = null;
+  let STATUS = { hasAccounts: false, setupRequired: true };
+  let ONLINE = false;
+  let LOCKED = false;
+  let ACTIVE_TX = null;
+  let WRITE_QUEUE = Promise.resolve();
+  let PENDING_WRITES = 0;
+  let HEARTBEAT = null;
+  let GENERATION = 0;
 
-  /* ---------- low level storage ---------- */
-  function readRaw(key, fallback) {
+  function clone(value) { return value == null ? value : JSON.parse(JSON.stringify(value)); }
+  function deepFreeze(value) {
+    if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+    Object.freeze(value);
+    Object.keys(value).forEach((key) => deepFreeze(value[key]));
+    return value;
+  }
+  function failure(message, status = 0, code = "SERVER_UNAVAILABLE") {
+    const error = new Error(message); error.status = status; error.code = code;
+    error.network = status === 0; return error;
+  }
+  function assertOnline() {
+    if (LOCKED || !ONLINE || !CURRENT) throw failure("The application is locked because the server cannot be validated.", 0, "LOCKED");
+  }
+  function dispatch(name, detail) {
+    try { global.dispatchEvent(new CustomEvent(name, { detail })); } catch { /* older browsers */ }
+  }
+
+  async function api(path, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeout || API_TIMEOUT);
+    const headers = { Accept: "application/json", ...(options.headers || {}) };
+    if (options.body !== undefined) headers["Content-Type"] = "application/json";
+    if (options.method && options.method !== "GET") headers["X-GroceryPOS-Request"] = "1";
     try {
-      const v = localStorage.getItem(key);
-      return v == null ? fallback : JSON.parse(v);
-    } catch (e) {
-      console.error("readRaw failed", key, e);
-      return fallback;
+      const response = await fetch(path, {
+        method: options.method || "GET", headers, credentials: "same-origin", cache: "no-store",
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: controller.signal,
+      });
+      let payload = null;
+      try { payload = await response.json(); } catch { payload = null; }
+      if (!response.ok) {
+        const error = failure(payload?.error || `Server request failed (${response.status}).`, response.status, payload?.code || "REQUEST_ERROR");
+        error.network = false;
+        throw error;
+      }
+      if (!payload || typeof payload !== "object") throw failure("The server returned an invalid response.", 502, "INVALID_RESPONSE");
+      return payload;
+    } catch (error) {
+      if (error && error.status) throw error;
+      const unavailable = failure("The server could not be reached. Protected operations are locked.", 0, "SERVER_UNAVAILABLE");
+      unavailable.cause = error;
+      throw unavailable;
+    } finally { clearTimeout(timer); }
+  }
+
+  async function protectedApi(path, options = {}) {
+    assertOnline();
+    const generation = GENERATION;
+    try {
+      const data = await api(path, options);
+      if (generation !== GENERATION) throw failure("The server session changed while a request was running.", 409, "SESSION_CHANGED");
+      return data;
+    } catch (error) { handleError(error); throw error; }
+  }
+
+  function setSnapshot(data, expectedGeneration = GENERATION) {
+    if (expectedGeneration !== GENERATION) throw failure("The server session changed while a request was running.", 409, "SESSION_CHANGED");
+    if (!data || !data.client || !data.user || !data.workspace || !Number.isInteger(data.revision)) {
+      throw failure("The server returned an invalid workspace snapshot.", 502, "INVALID_RESPONSE");
+    }
+    CURRENT = {
+      client: deepFreeze(clone(data.client)), user: deepFreeze(clone(data.user)),
+      ws: deepFreeze(clone(data.workspace)), revision: data.revision,
+    };
+    ONLINE = true; LOCKED = false;
+    STATUS.hasAccounts = true; STATUS.setupRequired = false;
+    return CURRENT;
+  }
+
+  function clearMemory() { CURRENT = null; ACTIVE_TX = null; ONLINE = false; }
+  function lock(message, unauthorized = false) {
+    GENERATION += 1;
+    clearMemory(); LOCKED = true;
+    dispatch("grocerypos:lock", { message: message || "Server validation failed. Protected functionality is locked.", unauthorized });
+  }
+  function handleError(error) {
+    if (!error) return;
+    if (error.network || error.status === 401 || error.status >= 500 || error.status === 403 && error.code === "UNAUTHORIZED") {
+      lock(error.message, error.status === 401);
     }
   }
-  function writeRaw(key, value) {
-    localStorage.setItem(key, JSON.stringify(value));
+
+  async function bootstrap() {
+    const generation = GENERATION;
+    const status = await api("/api/status");
+    STATUS = { hasAccounts: !!status.hasAccounts, setupRequired: !!status.setupRequired };
+    try {
+      const data = await api("/api/auth/session");
+      setSnapshot(data, generation);
+      return { authenticated: true, ...data };
+    } catch (error) {
+      if (error.status === 401) {
+        GENERATION += 1;
+        clearMemory(); LOCKED = false;
+        return { authenticated: false, ...STATUS };
+      }
+      throw error;
+    }
   }
 
-  /* ---------- id + crypto ---------- */
-  function uid(prefix) {
-    const rnd =
-      (typeof crypto !== "undefined" && crypto.randomUUID)
-        ? crypto.randomUUID()
-        : "xxxxxxxxxxxx".replace(/x/g, () => ((Math.random() * 16) | 0).toString(16));
-    return (prefix ? prefix + "_" : "") + rnd + Date.now().toString(36);
+  async function refresh() {
+    if (PENDING_WRITES) await WRITE_QUEUE;
+    const data = await protectedApi("/api/workspace");
+    return setSnapshot(data);
   }
 
-  async function makeSalt() {
-    const buf = new Uint8Array(16);
-    crypto.getRandomValues(buf);
-    return Array.from(buf).map((b) => b.toString(16).padStart(2, "0")).join("");
+  async function login(identifier, password) {
+    const generation = GENERATION;
+    const data = await api("/api/auth/login", { method: "POST", body: { identifier, password } });
+    setSnapshot(data, generation); STATUS.hasAccounts = true; STATUS.setupRequired = false;
+    return data;
+  }
+  async function setup(account) {
+    const data = await api("/api/auth/setup", { method: "POST", body: account });
+    STATUS.hasAccounts = true; STATUS.setupRequired = false;
+    return data;
+  }
+  async function logout() {
+    try {
+      await api("/api/auth/logout", { method: "POST", body: {} });
+      GENERATION += 1;
+      clearMemory(); LOCKED = false;
+    } catch (error) { handleError(error); throw error; }
+  }
+  async function changePassword(currentPassword, newPassword) {
+    const data = await protectedApi("/api/auth/password", { method: "POST", body: { currentPassword, newPassword } });
+    return setSnapshot(data);
+  }
+  async function verifyPassword(password) {
+    return protectedApi("/api/auth/verify-password", { method: "POST", body: { password } });
+  }
+  async function updateProfile(patch) {
+    const data = await protectedApi("/api/profile", { method: "POST", body: patch });
+    return setSnapshot(data);
+  }
+  async function saveEmployee(employee, existingId) {
+    const data = await protectedApi(existingId ? `/api/employees/${encodeURIComponent(existingId)}` : "/api/employees", {
+      method: existingId ? "PUT" : "POST", body: employee,
+    });
+    return setSnapshot(data);
+  }
+  async function deleteEmployee(employeeId) {
+    const data = await protectedApi(`/api/employees/${encodeURIComponent(employeeId)}`, { method: "DELETE", body: {} });
+    return setSnapshot(data);
+  }
+  async function completeSale(payload) {
+    const data = await protectedApi("/api/pos/sales", { method: "POST", body: payload });
+    setSnapshot(data);
+    return data;
+  }
+  async function holdSale(payload) {
+    const data = await protectedApi("/api/pos/sales", { method: "POST", body: { ...payload, hold: true } });
+    setSnapshot(data);
+    return data;
   }
 
-  async function hashPassword(password, salt) {
-    const enc = new TextEncoder();
-    const keyMaterial = await crypto.subtle.importKey(
-      "raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]
-    );
-    const bits = await crypto.subtle.deriveBits(
-      { name: "PBKDF2", salt: enc.encode(salt), iterations: 120000, hash: "SHA-256" },
-      keyMaterial, 256
-    );
-    return Array.from(new Uint8Array(bits))
-      .map((b) => b.toString(16).padStart(2, "0")).join("");
+  /* ---------- transient context and read-only collection facade ---------- */
+  function currentContext() {
+    assertOnline();
+    return ACTIVE_TX ? ACTIVE_TX.context : CURRENT;
+  }
+  function getSession() {
+    if (!CURRENT) return null;
+    return { clientId: CURRENT.client.id, userId: CURRENT.user.id, role: CURRENT.user.role, name: CURRENT.user.name };
+  }
+  function sessionClient() { return CURRENT ? CURRENT.client : null; }
+  function hasAccounts() { return !!STATUS.hasAccounts; }
+  function getClients() { return CURRENT ? [CURRENT.client] : []; }
+  function findClientByEmail(identifier) {
+    const value = String(identifier || "").trim().toLowerCase();
+    return CURRENT && String(CURRENT.client.email || "").toLowerCase() === value ? CURRENT.client : null;
+  }
+  function findClientById(clientId) { return CURRENT && CURRENT.client.id === clientId ? CURRENT.client : null; }
+  function getWorkspace(clientId) {
+    const ctx = currentContext();
+    if (ctx.client.id !== clientId) throw failure("Workspace access requires a server session for that workspace.", 403, "FORBIDDEN");
+    return ctx.ws;
   }
 
-  /* ---------- clients (auth accounts) ---------- */
-  function getClients() { return readRaw(CLIENTS_KEY, []); }
-  function saveClients(list) { writeRaw(CLIENTS_KEY, list); }
-
-  function findClientByEmail(email) {
-    const e = (email || "").trim().toLowerCase();
-    return getClients().find((c) => c.email.toLowerCase() === e) || null;
-  }
-  function findClientById(id) {
-    return getClients().find((c) => c.id === id) || null;
-  }
-
-  async function createClient(account) {
-    const clients = getClients();
-    const salt = await makeSalt();
-    const passwordHash = await hashPassword(account.password, salt);
-    const client = {
-      id: uid("cli"),
-      businessName: account.businessName,
-      email: (account.email || "").trim(),
-      ownerName: account.ownerName || "",
-      passwordHash,
-      salt,
-      logo: account.logo || null,
-      setupComplete: false,
-      createdAt: new Date().toISOString(),
-    };
-    clients.push(client);
-    saveClients(clients);
-    return client;
-  }
-
-  async function verifyClient(email, password) {
-    const client = findClientByEmail(email);
-    if (!client) return null;
-    const hash = await hashPassword(password, client.salt);
-    return hash === client.passwordHash ? client : null;
-  }
-
-  async function updateClientPassword(clientId, newPassword) {
-    const clients = getClients();
-    const c = clients.find((x) => x.id === clientId);
-    if (!c) return;
-    c.salt = await makeSalt();
-    c.passwordHash = await hashPassword(newPassword, c.salt);
-    saveClients(clients);
-  }
-
-  function setSetupComplete(clientId) {
-    const clients = getClients();
-    const c = clients.find((x) => x.id === clientId);
-    if (c) { c.setupComplete = true; saveClients(clients); }
-  }
-
-  function updateClient(clientId, patch) {
-    const clients = getClients();
-    const c = clients.find((x) => x.id === clientId);
-    if (!c) return null;
-    Object.assign(c, patch);
-    saveClients(clients);
-    if (CURRENT && CURRENT.client && CURRENT.client.id === clientId) Object.assign(CURRENT.client, patch);
-    return c;
-  }
-
-  /* ---------- session ---------- */
-  function setSession(session) { writeRaw(SESSION_KEY, session); }
-  function getSession() { return readRaw(SESSION_KEY, null); }
-  function clearSession() { localStorage.removeItem(SESSION_KEY); }
-
-  /* ---------- workspace (per-client business data) ---------- */
   function defaultWorkspace() {
     return {
       schemaVersion: SCHEMA_VERSION,
@@ -141,312 +213,245 @@
         receipt: { header: "", footer: "Thank you for shopping with us!", width: 80, showLogo: true },
         barcode: { type: "CODE128", prefix: "200" },
         inventory: { allowNegative: false, trackExpiry: true },
-        notifications: {
-          lowStock: true, expiring: true, expired: true,
-          purchase: true, supplierDue: true, customerDue: true, salesEvents: true,
-        },
+        notifications: { lowStock: true, expiring: true, expired: true, purchase: true, supplierDue: true, customerDue: true, salesEvents: true },
       },
-      categories: [],
-      products: [],
-      suppliers: [],
-      customers: [],
-      sales: [],
-      purchases: [],
-      expenses: [],
-      cash: [],
-      stockMovements: [],
-      returns: [],
-      employees: [],
-      notifications: [],
-      activities: [],
-      shifts: [],
+      categories: [], products: [], suppliers: [], customers: [], sales: [], purchases: [], expenses: [], cash: [],
+      stockMovements: [], returns: [], employees: [], notifications: [], activities: [], shifts: [],
     };
   }
 
-  function getWorkspace(clientId) {
-    const key = WS_PREFIX + clientId;
-    let ws = readRaw(key, null);
-    if (!ws) {
-      ws = defaultWorkspace();
-      writeRaw(key, ws);
-    }
-    // forward-compat: ensure all collections exist
-    const def = defaultWorkspace();
-    for (const k of Object.keys(def)) if (ws[k] == null) ws[k] = def[k];
-    return ws;
-  }
-  function saveWorkspace(clientId, ws) { writeRaw(WS_PREFIX + clientId, ws); }
-
-  /* ---------- current session context ---------- */
-  let CURRENT = null; // { client, user }
-
-  function sessionClient() {
-    const s = getSession();
-    if (!s) return null;
-    return findClientById(s.clientId) || null;
-  }
-
-  function currentContext() {
-    if (CURRENT) return CURRENT;
-    const s = getSession();
-    if (!s) return null;
-    const client = findClientById(s.clientId);
-    if (!client) return null;
-    const ws = getWorkspace(client.id);
-    CURRENT = { client, ws };
-    return CURRENT;
-  }
-
-  function refreshContext() { CURRENT = null; return currentContext(); }
-
-  /* ---------- generic collection helper ---------- */
   function col(name) {
     const ctx = currentContext();
-    if (!ctx) throw new Error("No active session");
-    return ctx.ws[name] || (ctx.ws[name] = []);
+    if (!ctx.ws[name]) {
+      if (ACTIVE_TX) ctx.ws[name] = [];
+      else return [];
+    }
+    return ctx.ws[name];
   }
-
   function listColl(name) { return col(name).slice(); }
-  function saveColl(name, arr) {
-    const ctx = currentContext();
-    ctx.ws[name] = arr;
-    saveWorkspace(ctx.client.id, ctx.ws);
-  }
-  function getRecord(name, id) { return col(name).find((r) => r.id === id) || null; }
-  function insert(name, record) {
-    const arr = col(name);
-    arr.push(record);
-    persist();
-    return record;
-  }
-  function update(name, id, patch) {
-    const arr = col(name);
-    const idx = arr.findIndex((r) => r.id === id);
-    if (idx === -1) return null;
-    arr[idx] = Object.assign({}, arr[idx], patch);
-    persist();
-    return arr[idx];
-  }
-  function remove(name, id) {
-    const arr = col(name);
-    const idx = arr.findIndex((r) => r.id === id);
-    if (idx === -1) return false;
-    arr.splice(idx, 1);
-    persist();
-    return true;
-  }
-  function persist() {
-    const ctx = currentContext();
-    saveWorkspace(ctx.client.id, ctx.ws);
-  }
-
-  /* ---------- activity + notifications ---------- */
-  function logActivity(type, message) {
-    const ctx = currentContext();
-    const rec = { id: uid("act"), type, message, at: new Date().toISOString(),
-      by: ctx.user ? ctx.user.name : "System" };
-    col("activities").unshift(rec);
-    if (col("activities").length > 500) col("activities").length = 500;
-    persist();
-  }
-
-  function notify(kind, title, desc, link) {
-    const rec = {
-      id: uid("ntf"), kind, title, desc, link: link || null,
-      read: false, at: new Date().toISOString(),
-    };
-    col("notifications").unshift(rec);
-    persist();
-    if (global.App && typeof global.App.refreshNav === "function") global.App.refreshNav();
-    return rec;
-  }
-
-  function markRead(id) {
-    const n = getRecord("notifications", id);
-    if (n) { n.read = true; persist(); }
-  }
-  function markAllRead() {
-    col("notifications").forEach((n) => (n.read = true));
-    persist();
-  }
-  function unreadCount() { return col("notifications").filter((n) => !n.read).length; }
-
-  /* ---------- transaction reference generator ---------- */
+  function getRecord(name, recordId) { return col(name).find((record) => record.id === recordId) || null; }
   function nextRef(prefix, name, field) {
-    const arr = col(name);
-    const f = field || "ref";
+    const records = col(name), key = field || "ref";
     let max = 0;
-    arr.forEach((r) => {
-      const m = (r[f] || "").match(/(\d+)$/);
-      if (m) max = Math.max(max, parseInt(m[1], 10));
+    records.forEach((record) => {
+      const match = String(record[key] || "").match(/(\d+)$/);
+      if (match) max = Math.max(max, parseInt(match[1], 10));
     });
     return prefix + "-" + String(max + 1).padStart(6, "0");
   }
-
-  /* ---------- Clear All Data (business records only) ---------- */
-  function clearAllData() {
-    const ctx = currentContext();
-    const keepSettings = ctx.ws.settings;
-    const keepEmployees = ctx.ws.employees; // user accounts are kept (auth infra)
-    const fresh = defaultWorkspace();
-    fresh.settings = keepSettings;       // preserve business + system settings
-    // Demo metadata describes records, not a separate data-retention feature.
-    // Clear All Data removes the records, so it must also remove that marker.
-    if (fresh.settings.demoData) delete fresh.settings.demoData;
-    fresh.employees = keepEmployees;     // preserve staff accounts
-    ctx.ws = fresh;
-    persist();
-    logActivity("system", "All business data was cleared by an administrator.");
+  function uid(prefix) {
+    const random = global.crypto?.randomUUID ? global.crypto.randomUUID() : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+    return `${prefix ? prefix + "_" : ""}${random}`;
   }
 
-  /* ---------- export / import ---------- */
-  const EXPORT_COLLECTIONS = [
-    "categories", "products", "suppliers", "customers", "sales", "purchases",
-    "expenses", "cash", "stockMovements", "returns", "employees", "notifications",
-    "activities", "shifts",
-  ];
+  function applyInsert(name, record) {
+    const ctx = currentContext();
+    if (!ctx.ws[name]) ctx.ws[name] = [];
+    ctx.ws[name].push(record);
+    return record;
+  }
+  function applyUpdate(name, recordId, patch) {
+    const records = col(name), index = records.findIndex((record) => record.id === recordId);
+    if (index === -1) return null;
+    records[index] = Object.assign({}, records[index], clone(patch));
+    return records[index];
+  }
+  function applyRemove(name, recordId) {
+    const records = col(name), index = records.findIndex((record) => record.id === recordId);
+    if (index === -1) return false;
+    records.splice(index, 1); return true;
+  }
+  function applyActivity(type, message) {
+    const ctx = currentContext();
+    const record = { id: uid("act"), type, message, at: new Date().toISOString(), by: ctx.user?.name || "System" };
+    if (!ctx.ws.activities) ctx.ws.activities = [];
+    ctx.ws.activities.unshift(record);
+    if (ctx.ws.activities.length > 500) ctx.ws.activities.length = 500;
+    return record;
+  }
+  function applyNotify(kind, title, description, link) {
+    const ctx = currentContext();
+    const record = { id: uid("ntf"), kind, title, desc: description, link: link || null, read: false, at: new Date().toISOString() };
+    if (!ctx.ws.notifications) ctx.ws.notifications = [];
+    ctx.ws.notifications.unshift(record);
+    return record;
+  }
 
+  /**
+   * Run a synchronous group of existing DB calls as one atomic server write.
+   * The callback works on a private draft; it is never sent anywhere until
+   * the server has authorized the complete revision-checked transaction.
+   */
+  function transaction(callback, options = {}) {
+    if (ACTIVE_TX) {
+      const result = callback();
+      if (result && typeof result.then === "function") throw new Error("Nested transactions must be synchronous.");
+      return result;
+    }
+    assertOnline();
+    if (typeof callback !== "function") throw new TypeError("A transaction callback is required.");
+    const run = async () => {
+      assertOnline();
+      const previous = CURRENT;
+      const requestGeneration = GENERATION;
+      const draft = clone(previous.ws);
+      const context = { client: previous.client, user: previous.user, ws: draft, revision: previous.revision };
+      ACTIVE_TX = { context };
+      let result;
+      try {
+        result = callback();
+        if (result && typeof result.then === "function") throw new Error("Transaction callbacks must be synchronous; await form input before starting the transaction.");
+      } catch (error) {
+        ACTIVE_TX = null;
+        throw error;
+      }
+      ACTIVE_TX = null;
+      PENDING_WRITES += 1;
+      try {
+        const data = await api("/api/workspace/commit", {
+          method: "POST", body: { baseRevision: previous.revision, workspace: draft, intent: options.intent || "crud" },
+        });
+        setSnapshot(data, requestGeneration);
+        return result;
+      } catch (error) {
+        handleError(error);
+        throw error;
+      } finally { PENDING_WRITES -= 1; }
+    };
+    const promise = WRITE_QUEUE.then(run, run);
+    WRITE_QUEUE = promise.catch(() => {});
+    return promise;
+  }
+
+  function insert(name, record) {
+    if (ACTIVE_TX) return applyInsert(name, clone(record));
+    return transaction(() => applyInsert(name, clone(record)));
+  }
+  function update(name, recordId, patch) {
+    if (ACTIVE_TX) return applyUpdate(name, recordId, patch);
+    return transaction(() => applyUpdate(name, recordId, patch));
+  }
+  function remove(name, recordId) {
+    if (ACTIVE_TX) return applyRemove(name, recordId);
+    return transaction(() => applyRemove(name, recordId));
+  }
+  function saveColl(name, records) {
+    if (ACTIVE_TX) { currentContext().ws[name] = clone(records); return currentContext().ws[name]; }
+    return transaction(() => { currentContext().ws[name] = clone(records); return currentContext().ws[name]; });
+  }
+  function saveWorkspace(clientId, workspace) {
+    if (!ACTIVE_TX) throw new Error("Direct workspace writes are disabled. Use DB.transaction or a server endpoint.");
+    if (currentContext().client.id !== clientId) throw new Error("Workspace session mismatch.");
+    currentContext().ws = workspace;
+    return workspace;
+  }
+  function persist() {
+    if (ACTIVE_TX) return;
+    throw new Error("Direct workspace persistence is disabled. Use DB.transaction or a server endpoint.");
+  }
+  function logActivity(type, message) {
+    if (ACTIVE_TX) return applyActivity(type, message);
+    return transaction(() => applyActivity(type, message), { intent: "activity" });
+  }
+  function notify(kind, title, description, link) {
+    if (ACTIVE_TX) return applyNotify(kind, title, description, link);
+    return transaction(() => applyNotify(kind, title, description, link), { intent: "notification" });
+  }
+  async function markRead(recordId) {
+    if (ACTIVE_TX) { const record = getRecord("notifications", recordId); if (record) record.read = true; return record; }
+    const data = await protectedApi("/api/notifications/read", { method: "POST", body: { ids: [recordId] } });
+    setSnapshot(data); return getRecord("notifications", recordId);
+  }
+  async function markAllRead() {
+    if (ACTIVE_TX) { col("notifications").forEach((record) => { record.read = true; }); return; }
+    const data = await protectedApi("/api/notifications/read", { method: "POST", body: { all: true } });
+    setSnapshot(data);
+  }
+  function unreadCount() { return col("notifications").filter((record) => !record.read).length; }
+
+  async function clearAllData(password) {
+    const data = await protectedApi("/api/workspace/clear", { method: "POST", body: { password } });
+    return setSnapshot(data);
+  }
+
+  /* ---------- backup / restore (the server repeats every validation) ---------- */
+  const EXPORT_COLLECTIONS = ["categories", "products", "suppliers", "customers", "sales", "purchases", "expenses", "cash", "stockMovements", "returns", "employees", "notifications", "activities", "shifts"];
   function canonical(value) {
     if (value === null || typeof value !== "object") return JSON.stringify(value);
-    if (Array.isArray(value)) return "[" + value.map((v) => canonical(v)).join(",") + "]";
-    return "{" + Object.keys(value).sort().filter((k) => value[k] !== undefined)
-      .map((k) => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
+    if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+    return "{" + Object.keys(value).sort().filter((key) => value[key] !== undefined).map((key) => JSON.stringify(key) + ":" + canonical(value[key])).join(",") + "}";
   }
-
+  function checksum(value) {
+    const text = canonical(value); let hash = 5381;
+    for (let index = 0; index < text.length; index += 1) hash = ((hash << 5) + hash + text.charCodeAt(index)) >>> 0;
+    return ("00000000" + hash.toString(16)).slice(-8);
+  }
   function exportBody(payload) {
-    return {
-      backupFormat: payload.backupFormat,
-      formatVersion: payload.formatVersion,
-      appVersion: payload.appVersion,
-      exportedAt: payload.exportedAt,
-      client: payload.client,
-      workspace: payload.workspace,
-    };
+    return { backupFormat: payload.backupFormat, formatVersion: payload.formatVersion, appVersion: payload.appVersion, exportedAt: payload.exportedAt, client: payload.client, workspace: payload.workspace };
   }
-
-  function exportWorkspace() {
-    const ctx = currentContext();
-    // Clone the workspace so authentication secrets never leak into a backup.
-    const workspace = JSON.parse(JSON.stringify(ctx.ws));
-    workspace.employees = (workspace.employees || []).map((employee) => {
-      const clean = Object.assign({}, employee);
-      delete clean.salt;
-      delete clean.passwordHash;
-      return clean;
-    });
-    const payload = {
-      backupFormat: "GROCERY_POS_BACKUP",
-      formatVersion: 1,
-      appVersion: "1.1.0",
-      exportedAt: new Date().toISOString(),
-      client: {
-        id: ctx.client.id,
-        businessName: ctx.client.businessName,
-        email: ctx.client.email,
-        ownerName: ctx.client.ownerName,
-      },
-      workspace,
-    };
-    payload.integrity = { algorithm: "fnv1a32", checksum: checksum(exportBody(payload)) };
-    return payload;
-  }
-
-  function checksum(obj) {
-    const str = canonical(obj);
-    let h = 5381;
-    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
-    return ("00000000" + h.toString(16)).slice(-8);
-  }
-
+  async function exportWorkspace() { return protectedApi("/api/workspace/export"); }
   function verifyExport(payload) {
     if (!payload || payload.backupFormat !== "GROCERY_POS_BACKUP") return { ok: false, error: "This is not a GroceryPOS backup file." };
     if (payload.formatVersion !== 1) return { ok: false, error: "Unsupported backup format version." };
     if (!payload.workspace || typeof payload.workspace !== "object" || Array.isArray(payload.workspace)) return { ok: false, error: "Backup has no valid workspace." };
     if (!payload.integrity || payload.integrity.algorithm !== "fnv1a32" || !payload.integrity.checksum) return { ok: false, error: "Backup integrity checksum is missing." };
-    const expected = checksum(exportBody(payload));
-    if (expected !== payload.integrity.checksum) return { ok: false, error: "Backup checksum does not match; the file may be damaged or modified." };
+    if (checksum(exportBody(payload)) !== payload.integrity.checksum) return { ok: false, error: "Backup checksum does not match; the file may be damaged or modified." };
     const allowed = new Set(["schemaVersion", "settings"].concat(EXPORT_COLLECTIONS));
-    for (const key of Object.keys(payload.workspace)) {
-      if (!allowed.has(key)) return { ok: false, error: "Backup contains an unknown workspace section: " + key };
-    }
+    for (const key of Object.keys(payload.workspace)) if (!allowed.has(key)) return { ok: false, error: "Backup contains an unknown workspace section: " + key };
     if (payload.workspace.settings && (typeof payload.workspace.settings !== "object" || Array.isArray(payload.workspace.settings))) return { ok: false, error: "Backup settings are invalid." };
-    for (const key of EXPORT_COLLECTIONS) {
-      if (payload.workspace[key] != null && !Array.isArray(payload.workspace[key])) return { ok: false, error: "Backup collection " + key + " is invalid." };
-    }
+    for (const key of EXPORT_COLLECTIONS) if (payload.workspace[key] != null && !Array.isArray(payload.workspace[key])) return { ok: false, error: "Backup collection " + key + " is invalid." };
     return { ok: true };
   }
-
-  function mergeObjects(base, extra) {
-    const out = Object.assign({}, base || {});
-    Object.keys(extra || {}).forEach((key) => {
-      const value = extra[key];
-      if (value && typeof value === "object" && !Array.isArray(value) && out[key] && typeof out[key] === "object" && !Array.isArray(out[key])) out[key] = mergeObjects(out[key], value);
-      else out[key] = value;
-    });
-    return out;
-  }
-
-  function importWorkspace(payload, mode) {
+  async function importWorkspace(payload, mode) {
     const verification = verifyExport(payload);
     if (!verification.ok) throw new Error(verification.error);
-    const ctx = currentContext();
-    const incoming = JSON.parse(JSON.stringify(payload.workspace));
-    const oldEmployees = ctx.ws.employees || [];
-    function restoreEmployeeSecrets(employee) {
-      const old = oldEmployees.find((e) => e.id === employee.id);
-      if (old) { employee.salt = old.salt; employee.passwordHash = old.passwordHash; }
-      return employee;
+    const data = await protectedApi("/api/workspace/import", { method: "POST", body: { payload, mode } });
+    return setSnapshot(data);
+  }
+  async function migrateLegacy(payload, mode, password) {
+    const verification = verifyExport(payload);
+    if (!verification.ok) throw new Error(verification.error);
+    const data = await protectedApi("/api/workspace/import", { method: "POST", body: { payload, mode, legacy: true, password } });
+    return setSnapshot(data);
+  }
+
+  /* ---------- availability / fail-closed lifecycle ---------- */
+  async function heartbeatCheck() {
+    if (PENDING_WRITES) return;
+    if (!CURRENT && !LOCKED) {
+      try { await api("/api/health", { timeout: 5000 }); }
+      catch (error) { if (error.network || error.status >= 500) lock(error.message, false); }
+      return;
     }
-    if (mode === "replace") {
-      const fresh = defaultWorkspace();
-      fresh.schemaVersion = incoming.schemaVersion || SCHEMA_VERSION;
-      fresh.settings = mergeObjects(fresh.settings, incoming.settings || {});
-      EXPORT_COLLECTIONS.forEach((key) => {
-        fresh[key] = Array.isArray(incoming[key]) ? incoming[key] : [];
-      });
-      fresh.employees = fresh.employees.map(restoreEmployeeSecrets);
-      ctx.ws = fresh;
-    } else {
-      // Merge by id. Existing records are never overwritten by an import.
-      ctx.ws.settings = mergeObjects(ctx.ws.settings, incoming.settings || {});
-      EXPORT_COLLECTIONS.forEach((key) => {
-        const target = col(key);
-        const existing = new Set(target.map((r) => r.id));
-        (incoming[key] || []).forEach((record) => {
-          if (!existing.has(record.id)) {
-            if (key === "employees") restoreEmployeeSecrets(record);
-            target.push(record);
-          }
-        });
-      });
+    try {
+      const wasLocked = LOCKED;
+      const data = await api("/api/auth/session", { timeout: 5000 });
+      setSnapshot(data);
+      if (wasLocked) dispatch("grocerypos:restored", {});
+    } catch (error) {
+      if (error.status === 401) lock(error.message, true);
+      else if (error.network || error.status >= 500) lock(error.message, false);
     }
-    persist();
-    logActivity("system", "Data import completed (mode: " + mode + ").");
+  }
+  function startHeartbeat() {
+    if (HEARTBEAT) clearInterval(HEARTBEAT);
+    HEARTBEAT = setInterval(heartbeatCheck, HEARTBEAT_MS);
+    global.addEventListener("offline", () => lock("Internet connection is unavailable. Protected functionality is locked.", false));
+    global.addEventListener("online", () => { if (LOCKED && typeof global.Boot === "function") global.Boot(); });
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) heartbeatCheck(); });
   }
 
   global.DB = {
-    /* storage */
-    ROOT, SCHEMA_VERSION,
-    readRaw, writeRaw,
-    /* crypto */
-    uid, hashPassword, makeSalt,
-    /* clients */
-    getClients, findClientByEmail, findClientById, createClient, verifyClient,
-    updateClientPassword, setSetupComplete, updateClient,
-    /* session */
-    setSession, getSession, clearSession, sessionClient,
-    /* workspace */
-    getWorkspace, saveWorkspace, defaultWorkspace,
-    currentContext, refreshContext,
-    /* collections */
-    col, listColl, saveColl, getRecord, insert, update, remove, persist,
-    /* activity / notify */
-    logActivity, notify, markRead, markAllRead, unreadCount,
-    /* refs */
-    nextRef,
-    /* destructive */
-    clearAllData,
-    /* io */
-    exportWorkspace, checksum, verifyExport, importWorkspace,
+    SCHEMA_VERSION,
+    bootstrap, refresh, login, setup, logout, changePassword, verifyPassword, updateProfile,
+    saveEmployee, deleteEmployee, completeSale, holdSale,
+    currentContext, getSession, sessionClient, hasAccounts, getClients, findClientByEmail, findClientById, getWorkspace,
+    defaultWorkspace,
+    col, listColl, saveColl, getRecord, insert, update, remove, persist, transaction,
+    logActivity, notify, markRead, markAllRead, unreadCount, nextRef, uid,
+    saveWorkspace, clearAllData, exportWorkspace, checksum, verifyExport, importWorkspace, migrateLegacy,
+    startHeartbeat, lock,
+    inTransaction: () => !!ACTIVE_TX,
+    isLocked: () => LOCKED, isOnline: () => ONLINE && !LOCKED,
   };
 })(window);

@@ -76,8 +76,10 @@
       if (!v) return;
       if (Core.num(v.amount) <= 0) { UI.toast("Expense amount must be greater than zero.", "warning"); return; }
       const ref = DB.nextRef("EXP", "expenses", "ref"), expenseId = DB.uid("exp"), date = new Date(v.date + "T00:00:00").toISOString();
-      DB.insert("expenses", { id: expenseId, ref, category: v.category, amount: Core.num(v.amount), method: v.method, date, note: v.note, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
-      DB.insert("cash", { id: DB.uid("cash"), type: "expense", amount: Core.num(v.amount), method: v.method, expenseId, note: v.note, ref, date, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+      await DB.transaction(() => {
+        DB.insert("expenses", { id: expenseId, ref, category: v.category, amount: Core.num(v.amount), method: v.method, date, note: v.note, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+        DB.insert("cash", { id: DB.uid("cash"), type: "expense", amount: Core.num(v.amount), method: v.method, expenseId, note: v.note, ref, date, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+      }, { intent: "expense" });
       UI.toast("Expense recorded.", "success"); draw();
     }
     async function onEdit(id) {
@@ -92,9 +94,11 @@
       if (!v) return;
       if (Core.num(v.amount) <= 0) { UI.toast("Expense amount must be greater than zero.", "warning"); return; }
       const date = new Date(v.date + "T00:00:00").toISOString();
-      DB.update("expenses", id, { category: v.category, amount: Core.num(v.amount), method: v.method, date, note: v.note });
-      const cash = DB.listColl("cash").find((c) => c.expenseId === id && c.type === "expense") || DB.listColl("cash").find((c) => c.ref === e.ref && c.type === "expense");
-      if (cash) DB.update("cash", cash.id, { amount: Core.num(v.amount), method: v.method, date, note: v.note });
+      await DB.transaction(() => {
+        DB.update("expenses", id, { category: v.category, amount: Core.num(v.amount), method: v.method, date, note: v.note });
+        const cash = DB.listColl("cash").find((c) => c.expenseId === id && c.type === "expense") || DB.listColl("cash").find((c) => c.ref === e.ref && c.type === "expense");
+        if (cash) DB.update("cash", cash.id, { amount: Core.num(v.amount), method: v.method, date, note: v.note });
+      }, { intent: "expense" });
       UI.toast("Updated.", "success"); draw();
     }
     async function onDelete(e) {
@@ -102,23 +106,29 @@
       const ex = DB.getRecord("expenses", id);
       const ok = await UI.confirm({ title: "Delete Expense", message: "Delete " + ex.ref + " (" + Core.money(ex.amount) + ")?", danger: true, confirmText: "Delete" });
       if (!ok) return;
-      DB.remove("expenses", id);
-      const cash = DB.listColl("cash").find((c) => c.expenseId === id && c.type === "expense") || DB.listColl("cash").find((c) => c.ref === ex.ref && c.type === "expense");
-      if (cash) DB.remove("cash", cash.id);
+      await DB.transaction(() => {
+        DB.remove("expenses", id);
+        const cash = DB.listColl("cash").find((c) => c.expenseId === id && c.type === "expense") || DB.listColl("cash").find((c) => c.ref === ex.ref && c.type === "expense");
+        if (cash) DB.remove("cash", cash.id);
+      }, { intent: "expense" });
       UI.toast("Deleted.", "success"); draw();
     }
     function manageCats() {
-      const cur = categories();
+      const cur = categories().slice();
       const m = UI.modal({ title: "Expense Categories", body: `
         <div id="catList">${cur.map((c, i) => `<div class="flex between center mb-1"><span class="pill slate">${Core.escapeHtml(c)}</span><button class="link-btn" data-rm="${i}">remove</button></div>`).join("")}</div>
         <div class="flex gap-1 mt-2"><input class="input" id="newCat" placeholder="New category name"><button class="btn btn-primary btn-sm" id="addCat">Add</button></div>` });
-      m.body.querySelector("#addCat").onclick = () => {
+      m.body.querySelector("#addCat").onclick = async () => {
         const v = m.body.querySelector("#newCat").value.trim(); if (!v) return;
-        cur.push(v); DB.currentContext().ws.settings.expenseCategories = cur; DB.persist();
+        await DB.transaction(() => {
+          cur.push(v); DB.currentContext().ws.settings.expenseCategories = cur;
+        }, { intent: "expense_categories" });
         m.close(); manageCats();
       };
-      m.body.querySelectorAll("[data-rm]").forEach((b) => b.onclick = () => {
-        cur.splice(+b.dataset.rm, 1); DB.currentContext().ws.settings.expenseCategories = cur; DB.persist();
+      m.body.querySelectorAll("[data-rm]").forEach((b) => b.onclick = async () => {
+        await DB.transaction(() => {
+          cur.splice(+b.dataset.rm, 1); DB.currentContext().ws.settings.expenseCategories = cur;
+        }, { intent: "expense_categories" });
         m.close(); manageCats();
       });
     }

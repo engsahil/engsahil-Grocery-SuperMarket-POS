@@ -8,6 +8,8 @@
   function render(root, options) {
     if (!global.Auth.can("settings.view")) { root.innerHTML = UI.emptyState("Access restricted", "Your role cannot view settings.", "shield"); return; }
     const canManage = global.Auth.can("settings.manage");
+    const canExport = canManage || global.Auth.can("data.export");
+    const canImport = canManage || global.Auth.can("data.import");
     const currentUser = global.Auth.currentUser();
     const demoAdministrator = !!(currentUser && (currentUser.isOwner || currentUser.role === "admin"));
     const businessOnly = !!(options && options.businessOnly);
@@ -19,7 +21,7 @@
       const ws = DB.currentContext().ws;
       const s = ws.settings;
       root.innerHTML = `
-        <div class="page-head"><h1>${businessOnly ? "Business Profile" : "Settings"}</h1><div class="spacer"></div><span class="pill slate">GroceryPOS v1.1.0</span></div>
+        <div class="page-head"><h1>${businessOnly ? "Business Profile" : "Settings"}</h1><div class="spacer"></div><span class="pill slate">GroceryPOS v2.0.0</span></div>
         ${businessOnly ? "" : `<div class="tabs">
           ${settingTab("business", "Business")}${settingTab("currency", "Currency & Tax")}${settingTab("receipt", "Receipt")}${settingTab("operations", "Operations")}${settingTab("notifications", "Notifications")}${settingTab("data", "Data & Security")}
         </div>`}
@@ -91,6 +93,7 @@
         const ws = DB.currentContext().ws;
         const bytes = new Blob([JSON.stringify(ws)]).size;
         const demo = global.DemoData ? global.DemoData.status() : { loaded: false, records: 0 };
+        const legacy = global.LegacyMigration ? global.LegacyMigration.inspect() : { available: false, clients: [], workspaces: [] };
         const demoActions = demoAdministrator ? `<div class="flex gap-1 wrap mt-2">
           <button class="btn btn-primary" id="loadDemo" ${demo.loaded ? "disabled" : ""}>${UI.icon("plus",15)} Load Demo Data</button>
           <button class="btn btn-danger" id="removeDemo" ${demo.loaded ? "" : "disabled"}>${UI.icon("trash",15)} Remove Demo Data</button>
@@ -108,20 +111,26 @@
           <div class="help mt-2">Breakdown: ${demo.suppliers || 0} suppliers · ${demo.customers || 0} customers · ${demo.sales || 0} sales · ${demo.purchases || 0} purchases · ${demo.payments || 0} payments · ${demo.expenses || 0} expenses · ${demo.movements || 0} movements · ${demo.returns || 0} returns.</div>
           <div class="help mt-2">Remove Demo Data is separate from Clear All Data. Removal is blocked if a genuine record depends on a demo record.</div>
         </div></div>
+        <div class="panel mb-3" id="legacyDataPanel"><div class="panel-head"><h3>Existing Browser Data</h3><span class="pill ${legacy.available ? "amber" : "slate"}">${legacy.available ? "Detected" : "None detected"}</span></div><div class="panel-body">
+          <p class="muted">If you used the previous browser-local version, its accounts and workspaces can be inspected here. Migration requires your current server password and never deletes the original browser data.</p>
+          ${legacy.available ? `<div class="muted small">${legacy.clients.length} legacy account(s) · ${legacy.workspaces.reduce((sum, item) => sum + item.records, 0)} business record(s). Credential hashes are excluded from migration backups.</div>` : `<div class="muted small">No readable gpstore_v1_* data was found in this browser profile.</div>`}
+          <div class="flex gap-1 wrap mt-2"><button class="btn btn-ghost" id="downloadLegacy" ${legacy.available && canExport ? "" : "disabled"}>${UI.icon("download",15)} Download Legacy Backup</button><button class="btn btn-primary" id="migrateLegacy" ${legacy.available && canImport ? "" : "disabled"}>${UI.icon("upload",15)} Migrate to Server</button></div>
+          <div class="help mt-2">${canExport || canImport ? "Merge is the safe default. Replace is destructive and requires separate confirmation. Existing server staff keep their server credentials; newly imported staff start disabled until an administrator sets a password." : "Your role is read-only for legacy backup and migration actions."}</div>
+        </div></div>
         <div class="grid cols-2">
           <div class="panel"><div class="panel-head"><h3>Backup & Restore</h3></div><div class="panel-body">
             <p class="muted">Export the complete workspace as JSON, including a integrity checksum. Password hashes and salts are never included.</p>
             <div class="kpi-row"><div class="kpi"><div class="k-label">Workspace size</div><div class="k-val" style="font-size:16px">${formatBytes(bytes)}</div></div><div class="kpi"><div class="k-label">Schema</div><div class="k-val" style="font-size:16px">v${ws.schemaVersion || 1}</div></div></div>
-            ${manageButton("exportData", "download", "Export JSON Backup")}
+            ${canExport ? `<button class="btn btn-primary" id="exportData">${UI.icon("download",15)} Export JSON Backup</button>` : '<div class="muted small">Read-only: you do not have data export permission.</div>'}
             <div class="divider"></div>
-            <div class="field"><label>Restore from JSON</label><input type="file" id="importFile" accept="application/json,.json" style="font-size:12px"></div>
+            <div class="field"><label>Restore from JSON</label><input type="file" id="importFile" accept="application/json,.json" style="font-size:12px" ${canImport ? "" : "disabled"}></div>
             <div class="help">Imports are rejected if the format or checksum is invalid. Choose merge or replace before anything is written.</div>
           </div></div>
           <div class="panel"><div class="panel-head"><h3>Danger Zone</h3></div><div class="panel-body">
             <p class="muted">Clear All Data permanently removes products, categories, suppliers, customers, sales, purchases, returns, expenses, cash entries, stock movements, shifts and notifications. Business settings and staff login profiles are retained.</p>
             <div class="pill red mb-2"> irreversible · password confirmation required</div>
             ${canManage ? `<button class="btn btn-danger" id="clearData">${UI.icon("trash",15)} Clear All Data</button>` : '<div class="muted small">You need Settings management permission for this action.</div>'}
-            <div class="divider"></div><div class="muted small">Local-only mode: data is stored in this browser. Export a backup before clearing or moving devices.</div>
+            <div class="divider"></div><div class="muted small">Server-only mode: business data is stored on the authorized server. Export a backup before clearing or moving devices.</div>
           </div></div>
         </div>`;
       }
@@ -151,84 +160,94 @@
       if (q("#loadDemo")) q("#loadDemo").onclick = loadDemo;
       if (q("#removeDemo")) q("#removeDemo").onclick = removeDemo;
       if (q("#clearData")) q("#clearData").onclick = clearData;
+      if (q("#downloadLegacy")) q("#downloadLegacy").onclick = downloadLegacy;
+      if (q("#migrateLegacy")) q("#migrateLegacy").onclick = openLegacyMigration;
     }
 
-    function saveBusiness() {
+    async function saveBusiness() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      const b = ws.settings.business || (ws.settings.business = {});
+      const current = DB.currentContext().ws.settings.business || {};
       const name = q("#setName").value.trim();
       const email = q("#setEmail").value.trim();
       if (!name) { UI.toast("Store name is required.", "warning"); return; }
       if (email && !Core.validEmail(email)) { UI.toast("Enter a valid business email.", "warning"); return; }
-      b.name = name; b.phone = q("#setPhone").value.trim(); b.address = q("#setAddress").value.trim(); b.email = email; b.taxId = q("#setTaxId").value.trim();
-      b.description = q("#setDescription") ? q("#setDescription").value.trim() : (b.description || "");
-      b.website = q("#setWebsite") ? q("#setWebsite").value.trim() : (b.website || "");
-      b.notes = q("#setNotes") ? q("#setNotes").value.trim() : (b.notes || "");
-      if (logoDraft) b.logo = logoDraft;
-      DB.updateClient(DB.currentContext().client.id, { businessName: name, logo: b.logo || null });
-      DB.persist(); logoDraft = null;
+      const business = {
+        name, phone: q("#setPhone").value.trim(), address: q("#setAddress").value.trim(), email,
+        taxId: q("#setTaxId").value.trim(),
+        description: q("#setDescription") ? q("#setDescription").value.trim() : (current.description || ""),
+        website: q("#setWebsite") ? q("#setWebsite").value.trim() : (current.website || ""),
+        notes: q("#setNotes") ? q("#setNotes").value.trim() : (current.notes || ""),
+        logo: logoDraft || current.logo || null,
+      };
+      await DB.updateProfile(currentUser.isOwner ? { businessName: name, logo: business.logo, business } : { business });
+      logoDraft = null;
       if (global.App.refreshBusinessLogos) global.App.refreshBusinessLogos();
       UI.toast("Business profile saved.", "success"); draw();
     }
-    function saveCurrency() {
+    async function saveCurrency() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      ws.settings.currency = { code: q("#setCurrencyCode").value.trim().toUpperCase() || "PKR", symbol: q("#setCurrencySymbol").value.trim() || "₨", position: q("#setCurrencyPos").value, decimal: Number(q("#setCurrencyDec").value) };
-      DB.persist(); UI.toast("Currency saved.", "success"); draw();
+      const value = { code: q("#setCurrencyCode").value.trim().toUpperCase() || "PKR", symbol: q("#setCurrencySymbol").value.trim() || "₨", position: q("#setCurrencyPos").value, decimal: Number(q("#setCurrencyDec").value) };
+      await DB.transaction(() => { DB.currentContext().ws.settings.currency = value; }, { intent: "settings" });
+      UI.toast("Currency saved.", "success"); draw();
     }
-    function saveTax() {
+    async function saveTax() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      ws.settings.tax = { enabled: q("#setTaxEnabled").checked, name: q("#setTaxName").value.trim() || "Tax", defaultRate: Math.max(0, Core.num(q("#setTaxRate").value)), inclusive: q("#setTaxInclusive").checked };
-      DB.persist(); UI.toast("Tax settings saved.", "success"); draw();
+      const value = { enabled: q("#setTaxEnabled").checked, name: q("#setTaxName").value.trim() || "Tax", defaultRate: Math.max(0, Core.num(q("#setTaxRate").value)), inclusive: q("#setTaxInclusive").checked };
+      await DB.transaction(() => { DB.currentContext().ws.settings.tax = value; }, { intent: "settings" });
+      UI.toast("Tax settings saved.", "success"); draw();
     }
-    function saveReceipt() {
+    async function saveReceipt() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      ws.settings.receipt = Object.assign({}, ws.settings.receipt, { header: q("#setReceiptHeader").value.trim(), footer: q("#setReceiptFooter").value.trim(), width: Core.num(q("#setReceiptWidth").value) || 80, showLogo: q("#setReceiptLogo").checked });
-      DB.persist(); UI.toast("Receipt settings saved.", "success"); draw();
+      const current = DB.currentContext().ws.settings.receipt;
+      const value = Object.assign({}, current, { header: q("#setReceiptHeader").value.trim(), footer: q("#setReceiptFooter").value.trim(), width: Core.num(q("#setReceiptWidth").value) || 80, showLogo: q("#setReceiptLogo").checked });
+      await DB.transaction(() => { DB.currentContext().ws.settings.receipt = value; }, { intent: "settings" });
+      UI.toast("Receipt settings saved.", "success"); draw();
     }
-    function saveInventory() {
+    async function saveInventory() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      ws.settings.inventory = Object.assign({}, ws.settings.inventory, { allowNegative: q("#setAllowNegative").checked, trackExpiry: q("#setTrackExpiry").checked });
-      DB.persist(); UI.toast("Inventory rules saved.", "success"); draw();
+      const current = DB.currentContext().ws.settings.inventory;
+      const value = Object.assign({}, current, { allowNegative: q("#setAllowNegative").checked, trackExpiry: q("#setTrackExpiry").checked });
+      await DB.transaction(() => { DB.currentContext().ws.settings.inventory = value; }, { intent: "settings" });
+      UI.toast("Inventory rules saved.", "success"); draw();
     }
-    function saveBarcode() {
+    async function saveBarcode() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      ws.settings.barcode = Object.assign({}, ws.settings.barcode, { prefix: q("#setBarcodePrefix").value.trim() || "200" });
-      DB.persist(); UI.toast("Barcode settings saved.", "success"); draw();
+      const current = DB.currentContext().ws.settings.barcode;
+      const value = Object.assign({}, current, { prefix: q("#setBarcodePrefix").value.trim() || "200" });
+      await DB.transaction(() => { DB.currentContext().ws.settings.barcode = value; }, { intent: "settings" });
+      UI.toast("Barcode settings saved.", "success"); draw();
     }
-    function saveNotifications() {
+    async function saveNotifications() {
       if (!canManage) return;
-      const ws = DB.currentContext().ws;
-      const n = ws.settings.notifications || (ws.settings.notifications = {});
-      root.querySelectorAll("[data-notify]").forEach((input) => { n[input.dataset.notify] = input.checked; });
-      DB.persist(); UI.toast("Notification preferences saved.", "success"); draw();
+      const current = DB.currentContext().ws.settings.notifications || {};
+      const value = { ...current };
+      root.querySelectorAll("[data-notify]").forEach((input) => { value[input.dataset.notify] = input.checked; });
+      await DB.transaction(() => { DB.currentContext().ws.settings.notifications = value; }, { intent: "settings" });
+      UI.toast("Notification preferences saved.", "success"); draw();
     }
 
-    function runChecks() {
-      const ws = DB.currentContext().ws, n = ws.settings.notifications || {};
+    async function runChecks() {
+      const n = DB.currentContext().ws.settings.notifications || {};
       let count = 0;
-      DB.listColl("products").filter((p) => p.status !== "archived").forEach((p) => {
-        if (n.lowStock !== false && Core.num(p.minStock) > 0 && Core.num(p.stock) <= Core.num(p.minStock)) { DB.notify("lowStock", "Low stock", p.name + " has " + Core.num(p.stock) + " " + (p.unit || "") + " remaining.", "inventory"); count++; }
-        if (p.expiryDate && Core.num(p.stock) > 0) {
-          const days = Math.round((new Date(p.expiryDate) - Date.now()) / 86400000);
-          if (days < 0 && n.expired !== false) { DB.notify("expired", "Expired stock", p.name + " expired on " + Core.date(p.expiryDate) + ".", "inventory"); count++; }
-          else if (days <= 30 && n.expiring !== false) { DB.notify("expiring", "Expiry approaching", p.name + " expires in " + days + " day(s).", "inventory"); count++; }
-        }
-      });
-      DB.listColl("purchases").filter((p) => Core.num(p.balance) > 0).forEach((p) => { if (n.supplierDue !== false) { DB.notify("supplierDue", "Supplier balance due", p.ref + " has " + Core.money(p.balance) + " outstanding.", "purchases"); count++; } });
-      DB.listColl("sales").filter((s) => Core.num(s.balance) > 0 && (s.type === "credit" || s.status === "credit")).forEach((s) => { if (n.customerDue !== false) { DB.notify("customerDue", "Customer balance due", s.ref + " has " + Core.money(s.balance) + " outstanding.", "sales"); count++; } });
+      await DB.transaction(() => {
+        DB.listColl("products").filter((p) => p.status !== "archived").forEach((p) => {
+          if (n.lowStock !== false && Core.num(p.minStock) > 0 && Core.num(p.stock) <= Core.num(p.minStock)) { DB.notify("lowStock", "Low stock", p.name + " has " + Core.num(p.stock) + " " + (p.unit || "") + " remaining.", "inventory"); count++; }
+          if (p.expiryDate && Core.num(p.stock) > 0) {
+            const days = Math.round((new Date(p.expiryDate) - Date.now()) / 86400000);
+            if (days < 0 && n.expired !== false) { DB.notify("expired", "Expired stock", p.name + " expired on " + Core.date(p.expiryDate) + ".", "inventory"); count++; }
+            else if (days <= 30 && n.expiring !== false) { DB.notify("expiring", "Expiry approaching", p.name + " expires in " + days + " day(s).", "inventory"); count++; }
+          }
+        });
+        DB.listColl("purchases").filter((p) => Core.num(p.balance) > 0).forEach((p) => { if (n.supplierDue !== false) { DB.notify("supplierDue", "Supplier balance due", p.ref + " has " + Core.money(p.balance) + " outstanding.", "purchases"); count++; } });
+        DB.listColl("sales").filter((s) => Core.num(s.balance) > 0 && (s.type === "credit" || s.status === "credit")).forEach((s) => { if (n.customerDue !== false) { DB.notify("customerDue", "Customer balance due", s.ref + " has " + Core.money(s.balance) + " outstanding.", "sales"); count++; } });
+      }, { intent: "notification" });
       UI.toast(count ? count + " notification(s) created from current records." : "No alerts found in current records.", "success"); draw();
     }
 
-    function exportData() {
-      if (!canManage) return;
+    async function exportData() {
+      if (!canExport) return;
       try {
-        const payload = DB.exportWorkspace();
+        const payload = await DB.exportWorkspace();
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
@@ -240,7 +259,7 @@
     }
 
     function readImport(file) {
-      if (!file || !canManage) return;
+      if (!file || !canImport) return;
       const reader = new FileReader();
       reader.onload = () => {
         let payload;
@@ -256,12 +275,56 @@
             const ok = await UI.confirm({ title: "Replace Workspace Data", message: "This replaces the current workspace business data with the backup. This cannot be undone.", danger: true, confirmText: "Replace Data" });
             if (!ok) return;
           }
-          try { DB.importWorkspace(payload, mode); m.close(); UI.toast("Backup imported successfully.", "success"); draw(); }
+          try { await DB.importWorkspace(payload, mode); m.close(); UI.toast("Backup imported successfully.", "success"); draw(); }
           catch (e) { UI.toast("Import failed: " + e.message, "error"); }
         };
       };
       reader.onerror = () => UI.toast("Could not read the selected file.", "error");
       reader.readAsText(file);
+    }
+
+    function legacyChoices(info) {
+      return info.clients.map((client) => `<option value="${Core.escapeHtml(client.id)}">${Core.escapeHtml(client.businessName || client.email || client.id)} (${Core.escapeHtml(client.id)})</option>`).join("");
+    }
+    function downloadLegacy() {
+      if (!canExport) { UI.toast("Your role does not allow legacy backup export.", "error"); return; }
+      const info = global.LegacyMigration.inspect();
+      if (!info.available) { UI.toast("No readable legacy browser data was found.", "warning"); return; }
+      const download = (clientId) => {
+        try { global.LegacyMigration.download(clientId); UI.toast("Sanitized legacy backup downloaded. Original browser data was not changed.", "success"); }
+        catch (error) { UI.toast(error.message, "error"); }
+      };
+      if (info.clients.length === 1) { download(info.clients[0].id); return; }
+      const m = UI.modal({ title: "Download Legacy Backup", wide: false,
+        body: `<div class="field"><label>Legacy account</label><select class="select" id="legacyDownloadClient">${legacyChoices(info)}</select></div>`,
+        foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="legacyDownloadConfirm">Download</button>` });
+      m.body.querySelector("#legacyDownloadConfirm").onclick = () => { download(m.body.querySelector("#legacyDownloadClient").value); m.close(); };
+    }
+    function openLegacyMigration() {
+      if (!canImport) { UI.toast("Your role does not allow legacy data migration.", "error"); return; }
+      const info = global.LegacyMigration.inspect();
+      if (!info.available) { UI.toast("No readable legacy browser data was found.", "warning"); return; }
+      const m = UI.modal({ title: "Migrate Legacy Browser Data", wide: false,
+        body: `<p class="muted">Choose the legacy account and import mode. The current server account and password are required. Original browser keys are left untouched.</p>
+          <div class="field"><label>Legacy account</label><select class="select" id="legacyMigrateClient">${legacyChoices(info)}</select></div>
+          <div class="field"><label>Import mode</label><select class="select" id="legacyMigrateMode"><option value="merge">Merge — keep existing server records</option><option value="replace">Replace — replace server business data</option></select></div>
+          <div class="field"><label>Current server password</label><input class="input" type="password" id="legacyMigratePassword" autocomplete="current-password"></div>
+          <div class="pill amber">New imported staff start disabled. Download a backup before replacing data.</div>`,
+        foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="legacyMigrateConfirm">${UI.icon("upload",15)} Migrate</button>` });
+      m.body.querySelector("#legacyMigrateConfirm").onclick = async () => {
+        const clientId = m.body.querySelector("#legacyMigrateClient").value;
+        const mode = m.body.querySelector("#legacyMigrateMode").value;
+        const password = m.body.querySelector("#legacyMigratePassword").value;
+        if (!password) { UI.toast("Enter your current server password.", "warning"); return; }
+        if (mode === "replace") {
+          const confirmed = await UI.confirm({ title: "Replace Server Data?", message: "This replaces current server business data with the selected legacy workspace. A fresh server backup is strongly recommended.", danger: true, confirmText: "Replace Data" });
+          if (!confirmed) return;
+        }
+        try {
+          await global.LegacyMigration.migrate(clientId, mode, password);
+          m.close(); UI.toast("Legacy data migrated to the server. Original browser data was left unchanged.", "success"); draw();
+        } catch (error) { UI.toast("Migration failed: " + error.message, "error"); }
+      };
     }
 
     async function loadDemo() {
@@ -275,7 +338,7 @@
       });
       if (!confirmed) return;
       try {
-        const result = global.DemoData.load();
+        const result = await DB.transaction(() => global.DemoData.load(), { intent: "demo" });
         if (global.App.refreshNav) global.App.refreshNav();
         UI.toast("Demo data loaded successfully: " + result.records + " records.", "success");
         draw();
@@ -296,7 +359,7 @@
       });
       if (!confirmed) return;
       let result;
-      try { result = global.DemoData.remove(); }
+      try { result = await DB.transaction(() => global.DemoData.remove(), { intent: "demo" }); }
       catch (error) { UI.toast("Demo removal failed: " + error.message, "error"); draw(); return; }
       if (!result.ok) {
         const conflicts = result.conflicts || [];
@@ -319,10 +382,7 @@
         const password = m.body.querySelector("#clearPassword").value;
         const phrase = m.body.querySelector("#clearPhrase").value.trim();
         if (phrase !== "CLEAR") { UI.toast("Type CLEAR exactly to confirm.", "warning"); return; }
-        const user = global.Auth.currentUser();
-        const verified = await global.Auth.authenticate(user.username, password);
-        if (!verified || verified.id !== user.id || verified.clientId !== user.clientId) { UI.toast("Password confirmation failed.", "error"); return; }
-        DB.clearAllData();
+        await DB.clearAllData(password);
         m.close(); UI.toast("All business data cleared.", "success"); global.App.go("dashboard");
       };
     }

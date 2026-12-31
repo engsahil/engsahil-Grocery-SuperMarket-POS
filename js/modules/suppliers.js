@@ -53,7 +53,6 @@
   }
 
   function openLedger(supId) {
-    Core.recalcSupplier(supId);
     const s = DB.getRecord("suppliers", supId); if (!s) return;
     const purchases = DB.listColl("purchases").filter((p) => p.supplierId === supId).sort((a, b) => new Date(b.date) - new Date(a.date));
     const payments = DB.listColl("cash").filter((c) => c.type === "supplier_pay" && c.ref2 === supId);
@@ -73,7 +72,6 @@
   }
 
   async function recordPayment(s, ledgerModal) {
-    Core.recalcSupplier(s.id);
     const current = DB.getRecord("suppliers", s.id) || s;
     const v = await Kit.formModal("Supplier Payment", [
       { name: "amount", label: "Amount paid", type: "price", required: true, min: 0.01, help: "Outstanding: " + Core.money(current.balance || 0) },
@@ -83,17 +81,19 @@
     const amt = Core.num(v.amount);
     if (amt <= 0) { UI.toast("Enter a payment greater than zero.", "warning"); return; }
     if (amt > Core.num(current.balance) + 0.001) { UI.toast("Payment cannot exceed the supplier's outstanding balance.", "warning"); return; }
-    const ref = DB.nextRef("PAY", "cash", "ref"), now = new Date().toISOString();
-    DB.insert("cash", { id: DB.uid("cash"), type: "supplier_pay", amount: amt, method: v.method, note: "Payment to " + s.name, ref, ref2: s.id, date: now, by: global.Auth.currentUser().name, createdAt: now });
-    let remaining = amt;
-    const purchases = DB.listColl("purchases").filter((p) => p.supplierId === s.id && Core.num(p.balance) > 0).sort((a, b) => new Date(a.date) - new Date(b.date));
-    for (const p of purchases) {
-      if (remaining <= 0) break;
-      const pay = Math.min(remaining, Core.num(p.balance));
-      DB.update("purchases", p.id, { paid: Core.num(p.paid) + pay, balance: Core.num(p.balance) - pay });
-      remaining = Core.round2(remaining - pay);
-    }
-    recalcBalances();
+    await DB.transaction(() => {
+      const ref = DB.nextRef("PAY", "cash", "ref"), now = new Date().toISOString();
+      DB.insert("cash", { id: DB.uid("cash"), type: "supplier_pay", amount: amt, method: v.method, note: "Payment to " + s.name, ref, ref2: s.id, date: now, by: global.Auth.currentUser().name, createdAt: now });
+      let remaining = amt;
+      const purchases = DB.listColl("purchases").filter((p) => p.supplierId === s.id && Core.num(p.balance) > 0).sort((a, b) => new Date(a.date) - new Date(b.date));
+      for (const p of purchases) {
+        if (remaining <= 0) break;
+        const pay = Math.min(remaining, Core.num(p.balance));
+        DB.update("purchases", p.id, { paid: Core.num(p.paid) + pay, balance: Core.num(p.balance) - pay });
+        remaining = Core.round2(remaining - pay);
+      }
+      recalcBalances();
+    }, { intent: "supplier_payment" });
     UI.toast("Payment recorded.", "success");
     ledgerModal.close(); openLedger(s.id);
   }

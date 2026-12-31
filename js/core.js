@@ -145,18 +145,22 @@
     return Math.max(0, num(sale.total) - num(sale.paid) - totals.returnedAmount + totals.refundedAmount);
   }
 
+  // These helpers may update the private draft used by DB.transaction. They
+  // never write an authorized snapshot directly: outside a transaction they
+  // are read-only calculations, and the server recomputes persisted values.
   function refreshSale(saleId) {
     const sale = DB.getRecord("sales", saleId);
     if (!sale) return null;
     const totals = saleReturnTotals(saleId);
     const balance = saleBalance(sale);
-    return DB.update("sales", saleId, {
+    const patch = {
       returnedAmount: round2(totals.returnedAmount),
       refundedAmount: round2(totals.refundedAmount),
       creditApplied: round2(totals.creditApplied),
       balance: round2(balance),
       type: balance > 0.001 ? "credit" : "sale",
-    });
+    };
+    return DB.inTransaction() ? DB.update("sales", saleId, patch) : patch;
   }
 
   function recalcCustomer(customerId) {
@@ -164,8 +168,10 @@
     const balance = DB.listColl("sales")
       .filter((s) => s.customerId === customerId && (s.status === "completed" || s.status === "credit"))
       .reduce((sum, s) => sum + saleBalance(s), 0);
-    const customer = DB.getRecord("customers", customerId);
-    if (customer) DB.update("customers", customerId, { balance: round2(balance) });
+    if (DB.inTransaction()) {
+      const customer = DB.getRecord("customers", customerId);
+      if (customer) DB.update("customers", customerId, { balance: round2(balance) });
+    }
     return round2(balance);
   }
 
@@ -174,8 +180,10 @@
     const due = DB.listColl("purchases")
       .filter((p) => p.supplierId === supplierId)
       .reduce((sum, p) => sum + num(p.balance), 0);
-    const supplier = DB.getRecord("suppliers", supplierId);
-    if (supplier) DB.update("suppliers", supplierId, { balance: round2(due) });
+    if (DB.inTransaction()) {
+      const supplier = DB.getRecord("suppliers", supplierId);
+      if (supplier) DB.update("suppliers", supplierId, { balance: round2(due) });
+    }
     return round2(due);
   }
 

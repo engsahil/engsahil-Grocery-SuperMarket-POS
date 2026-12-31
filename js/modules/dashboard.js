@@ -167,7 +167,7 @@
 
       <div class="grid cols-2 mt-3">
         <div class="panel">
-          <div class="panel-head"><h3>Recent Transactions</h3><span class="spacer"></span><button class="link-btn" onclick="App.go('sales')">View all</button></div>
+          <div class="panel-head"><h3>Recent Transactions</h3><span class="spacer"></span><button class="link-btn" data-go="sales">View all</button></div>
           <div class="panel-body" style="padding:0">
             ${recent.length ? `<div class="table-wrap" style="border:none"><table class="tbl"><tbody>` + recent.map((s) => `
               <tr><td><span class="mono">${s.ref}</span></td>
@@ -179,7 +179,7 @@
           </div>
         </div>
         <div class="panel">
-          <div class="panel-head"><h3>Low Stock Alerts</h3><span class="spacer"></span><button class="link-btn" onclick="App.go('inventory')">Inventory</button></div>
+          <div class="panel-head"><h3>Low Stock Alerts</h3><span class="spacer"></span><button class="link-btn" data-go="inventory">Inventory</button></div>
           <div class="panel-body" style="padding:0">
             ${(m.lowStock.length + m.expired.length) ? `<div class="table-wrap" style="border:none"><table class="tbl"><tbody>` +
               m.lowStock.concat(m.expired).slice(0, 8).map((p) => `
@@ -203,6 +203,9 @@
             </div>`).join("") : `<div class="muted">No activity recorded yet.</div>`}
         </div>
       </div>`;
+    root.querySelectorAll("[data-go]").forEach((button) => {
+      button.onclick = () => global.App.go(button.dataset.go);
+    });
   }
 
   function stat(ic, label, value, meta) {

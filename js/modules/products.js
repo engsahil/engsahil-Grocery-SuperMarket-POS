@@ -72,7 +72,7 @@
       const p = DB.getRecord("products", id);
       const ok = await UI.confirm({ title: "Archive Product", message: "Archive " + p.name + "? It will be hidden from billing but kept for history.", confirmText: "Archive" });
       if (!ok) return;
-      DB.update("products", id, { status: "archived" });
+      await DB.transaction(() => DB.update("products", id, { status: "archived" }), { intent: "products" });
       UI.toast("Archived.", "success"); draw();
     }
 
@@ -147,7 +147,7 @@
         <button class="link-btn" data-rmv>remove</button></div>`;
     }
 
-    function saveForm(p, m) {
+    async function saveForm(p, m) {
       const b = m.body;
       const name = b.querySelector("#p_name").value.trim();
       const price = Core.num(b.querySelector("#p_price").value);
@@ -179,22 +179,23 @@
         image: b.querySelector("#p_img").dataset.val || p?.image || null,
         units, variants, status: "active",
       };
-      if (p) {
-        const oldStock = Core.num(p.stock);
-        DB.update("products", p.id, rec);
-        if (oldStock !== rec.stock) {
-          DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: p.id, productName: p.name, type: "adjustment", qty: rec.stock - oldStock, reason: "Product edit adjustment", ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+      await DB.transaction(() => {
+        if (p) {
+          const oldStock = Core.num(p.stock);
+          DB.update("products", p.id, rec);
+          if (oldStock !== rec.stock) {
+            DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: p.id, productName: p.name, type: "adjustment", qty: rec.stock - oldStock, reason: "Product edit adjustment", ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+          }
+          DB.logActivity("product", "Updated product " + name);
+        } else {
+          rec.id = DB.uid("prod"); rec.createdAt = new Date().toISOString();
+          DB.insert("products", rec);
+          if (rec.stock > 0) DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: rec.id, productName: name, type: "opening", qty: rec.stock, reason: "Opening stock", ref: rec.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+          DB.logActivity("product", "Added product " + name);
+          UI.notify("sale", "Product added", name + " is now available at the POS", "products");
         }
-        DB.logActivity("product", "Updated product " + name);
-        UI.toast("Product updated.", "success");
-      } else {
-        rec.id = DB.uid("prod"); rec.createdAt = new Date().toISOString();
-        DB.insert("products", rec);
-        if (rec.stock > 0) DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: rec.id, productName: name, type: "opening", qty: rec.stock, reason: "Opening stock", ref: rec.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
-        DB.logActivity("product", "Added product " + name);
-        UI.notify("sale", "Product added", name + " is now available at the POS", "products");
-        UI.toast("Product added.", "success");
-      }
+      }, { intent: "products" });
+      UI.toast(p ? "Product updated." : "Product added.", "success");
       m.close(); draw();
     }
 
