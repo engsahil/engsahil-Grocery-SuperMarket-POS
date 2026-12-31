@@ -174,8 +174,10 @@
         const values = await formModal(cfg.addTitle || "Add " + cfg.title, cfg.formFields, cfg.defaults || {}, {});
         if (!values) return;
         const rec = Object.assign({ id: DB.uid(cfg.collection.slice(0, 3)), createdAt: new Date().toISOString() }, cfg.makeRecord ? cfg.makeRecord(values) : values);
-        DB.insert(cfg.collection, rec);
-        cfg.onChange && cfg.onChange();
+        await DB.transaction(() => {
+          DB.insert(cfg.collection, rec);
+          cfg.onChange && cfg.onChange();
+        }, { intent: cfg.intent || "crud" });
         UI.toast(cfg.title + " added.", "success"); draw();
       }
       async function onEdit(id) {
@@ -183,8 +185,10 @@
         const values = await formModal("Edit " + cfg.title, cfg.formFields, r, {});
         if (!values) return;
         const patch = cfg.makeRecord ? cfg.makeRecord(values, r) : values;
-        DB.update(cfg.collection, id, patch);
-        cfg.onChange && cfg.onChange();
+        await DB.transaction(() => {
+          DB.update(cfg.collection, id, patch);
+          cfg.onChange && cfg.onChange();
+        }, { intent: cfg.intent || "crud" });
         UI.toast("Saved.", "success"); draw();
       }
       async function onDelete(id) {
@@ -192,16 +196,21 @@
         const ok = await UI.confirm({ title: "Delete", message: "Delete " + (r && (r.name || r.ref || "this record")) + "? This cannot be undone.", danger: true, confirmText: "Delete" });
         if (!ok) return;
         if (cfg.onDelete) { const blocked = cfg.onDelete(r); if (blocked === false) return; }
-        DB.remove(cfg.collection, id);
-        cfg.onChange && cfg.onChange();
+        await DB.transaction(() => {
+          DB.remove(cfg.collection, id);
+          cfg.onChange && cfg.onChange();
+        }, { intent: cfg.intent || "crud" });
         UI.toast("Deleted.", "success"); draw();
       }
       async function onArchive(id) {
         const r = DB.getRecord(cfg.collection, id);
         const ok = await UI.confirm({ title: "Archive", message: "Archive " + (r && r.name) + "? It will be hidden from active lists but retained for history.", confirmText: "Archive" });
         if (!ok) return;
-        DB.update(cfg.collection, id, { status: "archived" });
-        cfg.onChange && cfg.onChange(); UI.toast("Archived.", "success"); draw();
+        await DB.transaction(() => {
+          DB.update(cfg.collection, id, { status: "archived" });
+          cfg.onChange && cfg.onChange();
+        }, { intent: cfg.intent || "crud" });
+        UI.toast("Archived.", "success"); draw();
       }
 
       // bind image handlers after modal opens — override formModal via wrapper

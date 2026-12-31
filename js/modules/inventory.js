@@ -102,7 +102,7 @@
         </div>
         <div class="field"><label>Reason</label><input class="input" id="adjReason" placeholder="Optional note"></div>`,
         foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="adjSave">${UI.icon("save",15)} Apply</button>` });
-      m.body.querySelector("#adjSave").onclick = () => {
+      m.body.querySelector("#adjSave").onclick = async () => {
         const pid = m.body.querySelector("#adjProd").value;
         const type = m.body.querySelector("#adjType").value;
         const q = Core.num(m.body.querySelector("#adjQty").value);
@@ -111,10 +111,12 @@
         const p = DB.getRecord("products", pid);
         const allowNeg = DB.currentContext().ws.settings.inventory.allowNegative;
         if (!allowNeg && Core.num(p.stock) + q < 0) { UI.toast("Would create negative stock. Disallowed.", "error"); return; }
-        DB.update("products", pid, { stock: Core.num(p.stock) + q });
-        DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: pid, productName: p.name, type, qty: q, reason: reason || type, ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
-        DB.logActivity("inventory", `Adjusted ${p.name} by ${q}`);
-        if (type === "expiry" || type === "damage") UI.notify("expired", "Stock written off", p.name + " (" + q + " " + (p.unit||"") + ")", "inventory");
+        await DB.transaction(() => {
+          DB.update("products", pid, { stock: Core.num(p.stock) + q });
+          DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: pid, productName: p.name, type, qty: q, reason: reason || type, ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+          DB.logActivity("inventory", `Adjusted ${p.name} by ${q}`);
+          if (type === "expiry" || type === "damage") UI.notify("expired", "Stock written off", p.name + " (" + q + " " + (p.unit||"") + ")", "inventory");
+        }, { intent: "inventory" });
         UI.toast("Stock adjusted.", "success"); m.close(); draw();
       };
     }
@@ -125,7 +127,7 @@
         <div class="row2"><div class="field"><label>From</label><input class="input" id="trfFrom" placeholder="e.g. Main Shelf"></div><div class="field"><label>To</label><input class="input" id="trfTo" placeholder="e.g. Cold Storage"></div></div>
         <div class="field"><label>Quantity</label><input class="input" type="number" step="0.01" min="0.01" id="trfQty"></div>`,
         foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="trfSave">${UI.icon("save",15)} Transfer</button>` });
-      m.body.querySelector("#trfSave").onclick = () => {
+      m.body.querySelector("#trfSave").onclick = async () => {
         const pid = m.body.querySelector("#trfProd").value;
         const q = Core.num(m.body.querySelector("#trfQty").value);
         const from = m.body.querySelector("#trfFrom").value.trim() || "Source";
@@ -134,8 +136,10 @@
         const allowNeg = DB.currentContext().ws.settings.inventory.allowNegative;
         if (q <= 0) { UI.toast("Enter a positive quantity.", "warning"); return; }
         if (!allowNeg && Core.num(p.stock) < q) { UI.toast("Insufficient stock.", "error"); return; }
-        DB.update("products", pid, { stock: Core.num(p.stock) - q });
-        DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: pid, productName: p.name, type: "transfer", qty: -q, reason: `Transfer ${from} → ${to}`, ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+        await DB.transaction(() => {
+          DB.update("products", pid, { stock: Core.num(p.stock) - q });
+          DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: pid, productName: p.name, type: "transfer", qty: -q, reason: `Transfer ${from} → ${to}`, ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+        }, { intent: "inventory" });
         UI.toast("Transfer recorded.", "success"); m.close(); draw();
       };
     }
@@ -146,21 +150,23 @@
         body: `<p class="muted mb-1">Enter the actual counted quantity for each item. Differences are logged as adjustments.</p>
           <div class="table-wrap"><table class="tbl"><thead><tr><th>Product</th><th class="t-right">System</th><th class="t-right">Counted</th></tr></thead><tbody>${rows}</tbody></table></div>`,
         foot: `<button class="btn btn-ghost" data-close>Cancel</button><button class="btn btn-primary" id="cntSave">${UI.icon("save",15)} Save Count</button>` });
-      m.body.querySelector("#cntSave").onclick = () => {
+      m.body.querySelector("#cntSave").onclick = async () => {
         let changed = 0;
-        m.body.querySelectorAll("[data-count]").forEach((inp) => {
-          const pid = inp.dataset.count; const counted = Core.num(inp.value);
-          const p = DB.getRecord("products", pid);
-          if (Core.num(p.stock) !== counted) {
-            const diff = counted - Core.num(p.stock);
-            const allowNeg = DB.currentContext().ws.settings.inventory.allowNegative;
-            if (!allowNeg && diff < 0 && Core.num(p.stock) + diff < 0) return;
-            DB.update("products", pid, { stock: counted });
-            DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: pid, productName: p.name, type: "adjustment", qty: diff, reason: "Physical count", ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
-            changed++;
-          }
-        });
-        DB.logActivity("inventory", `Physical count updated ${changed} item(s)`);
+        await DB.transaction(() => {
+          m.body.querySelectorAll("[data-count]").forEach((inp) => {
+            const pid = inp.dataset.count; const counted = Core.num(inp.value);
+            const p = DB.getRecord("products", pid);
+            if (Core.num(p.stock) !== counted) {
+              const diff = counted - Core.num(p.stock);
+              const allowNeg = DB.currentContext().ws.settings.inventory.allowNegative;
+              if (!allowNeg && diff < 0 && Core.num(p.stock) + diff < 0) return;
+              DB.update("products", pid, { stock: counted });
+              DB.insert("stockMovements", { id: DB.uid("sm"), date: new Date().toISOString(), productId: pid, productName: p.name, type: "adjustment", qty: diff, reason: "Physical count", ref: p.sku, by: global.Auth.currentUser().name, createdAt: new Date().toISOString() });
+              changed++;
+            }
+          });
+          DB.logActivity("inventory", `Physical count updated ${changed} item(s)`);
+        }, { intent: "inventory" });
         UI.toast(changed + " product(s) reconciled.", "success"); m.close(); draw();
       };
     }

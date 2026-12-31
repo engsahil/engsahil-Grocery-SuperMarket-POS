@@ -43,7 +43,7 @@
           </article>
         </main>
         <footer class="legal-page-foot">
-          GroceryPOS v1.1.0 &middot; <a href="#/privacy-policy">Privacy Policy</a> &middot; <a href="#/terms-and-conditions">Terms &amp; Conditions</a>
+          GroceryPOS v2.0.0 &middot; <a href="#/privacy-policy">Privacy Policy</a> &middot; <a href="#/terms-and-conditions">Terms &amp; Conditions</a>
         </footer>
       </div>`;
   }

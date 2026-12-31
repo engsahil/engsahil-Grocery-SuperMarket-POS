@@ -68,6 +68,7 @@
   function assertAdministrator() {
     const user = global.Auth.currentUser();
     if (!user || (!user.isOwner && user.role !== "admin")) throw new Error("Only the store owner or an administrator can manage demo data.");
+    if (!DB.inTransaction()) throw new Error("Demo data changes must use a server transaction.");
   }
   function count(collection) { return DB.listColl(collection).filter(isDemo).length; }
 

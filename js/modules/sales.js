@@ -130,12 +130,14 @@
       const entered = ((await UI.prompt({ title: "Payment Method", message: "Method for this payment? (cash, card, bank or wallet)", placeholder: "cash", confirmText: "OK" })) || "").trim().toLowerCase();
       const pmethod = ["cash", "card", "bank", "wallet"].includes(entered) ? entered : null;
       if (!pmethod) { UI.toast("Choose cash, card, bank or wallet.", "warning"); return; }
-      const ref = DB.nextRef("CPAY", "cash", "ref"), now = new Date().toISOString();
-      DB.insert("cash", { id: DB.uid("cash"), type: "customer_pay", amount: a, method: pmethod, saleId: s.id, saleRef: s.ref, note: "Payment " + s.ref, ref, ref2: s.customerId, date: now, by: global.Auth.currentUser().name, createdAt: now });
-      DB.update("sales", s.id, { paid: Core.num(s.paid) + a });
-      Core.refreshSale(s.id);
-      if (s.customerId) Core.recalcCustomer(s.customerId);
-      DB.logActivity("sale", "Collected " + Core.money(a) + " toward " + s.ref + " via " + pmethod);
+      await DB.transaction(() => {
+        const ref = DB.nextRef("CPAY", "cash", "ref"), now = new Date().toISOString();
+        DB.insert("cash", { id: DB.uid("cash"), type: "customer_pay", amount: a, method: pmethod, saleId: s.id, saleRef: s.ref, note: "Payment " + s.ref, ref, ref2: s.customerId, date: now, by: global.Auth.currentUser().name, createdAt: now });
+        DB.update("sales", s.id, { paid: Core.num(s.paid) + a });
+        Core.refreshSale(s.id);
+        if (s.customerId) Core.recalcCustomer(s.customerId);
+        DB.logActivity("sale", "Collected " + Core.money(a) + " toward " + s.ref + " via " + pmethod);
+      }, { intent: "customer_payment" });
       UI.toast("Payment collected.", "success"); page=1; draw();
     }
     async function cancelSale(id) {
@@ -147,16 +149,18 @@
       const reason = await UI.prompt({ title: "Authorization", message: "Enter a reason for cancellation (logged for audit):", confirmText: "Confirm" });
       if (reason == null) return;
       if (!reason.trim()) { UI.toast("A cancellation reason is required.", "warning"); return; }
-      const now = new Date().toISOString();
-      // Returns are blocked above, so every original quantity can be restored once.
-      s.items.forEach((it) => { const p = DB.getRecord("products", it.productId); if (p) { DB.update("products", p.id, { stock: Core.num(p.stock) + Core.num(it.qty) }); DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId: p.id, productName: p.name, type: "return", qty: Core.num(it.qty), reason: "Cancelled " + s.ref, ref: s.ref, by: global.Auth.currentUser().name, createdAt: now }); } });
-      // Reverse actual receipt entries, not refund entries. Non-cash methods stay
-      // in the audit ledger but do not change the physical drawer.
-      const related = DB.listColl("cash").filter((c) => (c.saleId === s.id || c.saleRef === s.ref || c.ref === s.ref) && (c.type === "sale" || c.type === "customer_pay"));
-      related.forEach((c) => DB.insert("cash", { id: DB.uid("cash"), type: "expense", amount: c.amount, method: c.method || "cash", saleId: s.id, saleRef: s.ref, reversalOf: c.id, ref: "REV-" + c.ref, note: "Cancellation reversal " + s.ref, date: now, by: global.Auth.currentUser().name, createdAt: now }));
-      DB.update("sales", s.id, { status: "cancelled", cancelledAt: now, cancelledBy: global.Auth.currentUser().name, cancelReason: reason.trim(), balance: 0 });
-      if (s.customerId) Core.recalcCustomer(s.customerId);
-      DB.logActivity("sale", "Cancelled sale " + s.ref + " — " + reason);
+      await DB.transaction(() => {
+        const now = new Date().toISOString();
+        // Returns are blocked above, so every original quantity can be restored once.
+        s.items.forEach((it) => { const p = DB.getRecord("products", it.productId); if (p) { DB.update("products", p.id, { stock: Core.num(p.stock) + Core.num(it.qty) }); DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId: p.id, productName: p.name, type: "return", qty: Core.num(it.qty), reason: "Cancelled " + s.ref, ref: s.ref, by: global.Auth.currentUser().name, createdAt: now }); } });
+        // Reverse actual receipt entries, not refund entries. Non-cash methods stay
+        // in the audit ledger but do not change the physical drawer.
+        const related = DB.listColl("cash").filter((c) => (c.saleId === s.id || c.saleRef === s.ref || c.ref === s.ref) && (c.type === "sale" || c.type === "customer_pay"));
+        related.forEach((c) => DB.insert("cash", { id: DB.uid("cash"), type: "expense", amount: c.amount, method: c.method || "cash", saleId: s.id, saleRef: s.ref, reversalOf: c.id, ref: "REV-" + c.ref, note: "Cancellation reversal " + s.ref, date: now, by: global.Auth.currentUser().name, createdAt: now }));
+        DB.update("sales", s.id, { status: "cancelled", cancelledAt: now, cancelledBy: global.Auth.currentUser().name, cancelReason: reason.trim(), balance: 0 });
+        if (s.customerId) Core.recalcCustomer(s.customerId);
+        DB.logActivity("sale", "Cancelled sale " + s.ref + " — " + reason);
+      }, { intent: "sale_cancel" });
       UI.toast("Sale cancelled and reversed.", "success"); draw();
     }
 

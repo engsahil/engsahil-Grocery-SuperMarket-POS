@@ -95,20 +95,15 @@
       // uniqueness
       const dup = DB.listColl("employees").find((x)=>x.username.toLowerCase()===username.toLowerCase() && x.id!==(e&&e.id));
       if (dup) { UI.toast("Username already exists.", "warning"); return; }
-      if (DB.findClientByEmail(username)) { UI.toast("That username is already used by a store owner account.", "warning"); return; }
-      let permissions = role === "custom" ? Array.from(m.body.querySelectorAll("[data-cap]:checked")).map((c)=>c.dataset.cap) : undefined;
-      if (e) {
-        const patch = { name, username, phone: m.body.querySelector("#e_phone").value.trim(), role, status, permissions: role==="custom"?permissions:e.permissions };
-        if (pw) { e.salt = await DB.makeSalt(); e.passwordHash = await DB.hashPassword(pw, e.salt); patch.salt=e.salt; patch.passwordHash=e.passwordHash; }
-        DB.update("employees", e.id, patch);
-        UI.toast("Employee updated.", "success");
-      } else {
-        if (!pw || pw.length < 6) { UI.toast("Password must be at least 6 characters.", "warning"); return; }
-        const salt = await DB.makeSalt();
-        const passwordHash = await DB.hashPassword(pw, salt);
-        DB.insert("employees", { id: DB.uid("emp"), name, username, phone: m.body.querySelector("#e_phone").value.trim(), role, status, permissions: role==="custom"?permissions:[], salt, passwordHash, createdAt: new Date().toISOString(), lastActive: new Date().toISOString() });
-        UI.toast("Employee added.", "success");
+      if ((!e || (e.status === "disabled" && status === "active" && !e.passwordHash)) && (!pw || pw.length < 6)) {
+        UI.toast("Password must be at least 6 characters.", "warning"); return;
       }
+      const permissions = role === "custom" ? Array.from(m.body.querySelectorAll("[data-cap]:checked")).map((c)=>c.dataset.cap) : undefined;
+      await DB.saveEmployee({
+        name, username, phone: m.body.querySelector("#e_phone").value.trim(), role, status,
+        permissions: role === "custom" ? permissions : [], password: pw || undefined,
+      }, e ? e.id : null);
+      UI.toast(e ? "Employee updated." : "Employee added.", "success");
       m.close(); draw();
     }
     async function onDelete(ev) {
@@ -117,7 +112,7 @@
       if (global.Auth.currentUser() && global.Auth.currentUser().id === id) { UI.toast("You cannot remove the account you are currently using.", "warning"); return; }
       const ok = await UI.confirm({ title:"Remove Employee", message:"Remove "+e.name+"? They will no longer be able to sign in.", danger:true, confirmText:"Remove" });
       if (!ok) return;
-      DB.remove("employees", id);
+      await DB.deleteEmployee(id);
       UI.toast("Employee removed.", "success"); draw();
     }
     draw();

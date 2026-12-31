@@ -1,45 +1,56 @@
-# GroceryPOS v1.1.0 — Testing summary
+# GroceryPOS v2.0.0 — Verification summary
 
-Test date: 2026-12-27 (America/Los_Angeles)
+Test date: **2026-12-31 (UTC)**
 
-## Automated browser results
+## Build and static checks
 
-All browser suites ran against the local static preview and reported no page errors or console errors.
+- JavaScript syntax checks passed for `js/*.js`, `js/modules/*.js`, `server/*.mjs`, `server.mjs`, and `scripts/*.mjs`.
+- `git diff --check` passed.
+- `npm run build` passed with the dependency-free Node build script. The build produced **28 static files plus `build-manifest.json`**, and all local assets referenced by `index.html` were validated.
+- The generated `dist/` directory and runtime data are ignored by Git; QA scripts and browser binaries remain outside the repository.
+- Built and no-build static allowlist checks passed: frontend assets and deployment docs were served, while server source, runtime data, dotfiles, and encoded traversal paths were rejected.
+
+## API and workflow verification
+
+Temporary QA harnesses against a clean Node server and a fresh JSON data file passed:
 
 | Suite | Result | Coverage |
 |---|---:|---|
-| Main E2E | 13/13 passed | Setup/login, CRUD, products, expenses/cash, purchases, POS, returns, reports/CSV, employees, backup/import, Clear All Data, staff roles, profile/password update |
-| Edge E2E | 11/11 passed | Settings, inventory adjustments/transfers/counts, purchase validation/returns, split/credit payments, held sales, search, reports, cash reconciliation, tampered-backup rejection |
-| Accounting E2E | 7/7 passed | Return-aware revenue/COGS, cancellation safeguards, repeated credit returns, exchanges, cash reversal, customer/supplier non-cash payments |
-| Request E2E | 9/9 passed | Two-screen setup, password toggles/credentials, Business Profile/logo/receipt, demo integrity, module rendering, confirmed removal, dependency blocking, reload, administrator guard |
+| API integration | Passed | Setup, login, safe snapshots, product commit, server-priced POS sale, stale revision rejection, CSRF rejection, password rotation, logout |
+| Business workflows | Passed | CRUD, products, purchase/receive/payment, POS/credit/payment, sale refund/cancel, purchase return, expense, cash, settings, export/import |
+| Held sales | Passed | Server-priced hold, failed-checkout rollback, atomic held-row replacement, captured prices, stock, cash entries, replay rejection |
+| Authorization | Passed | HttpOnly/Strict cookie, unauthenticated rejection, origin/CSRF checks, role denials, manager notification writes, tamper rejection, disabled-session revocation |
+| Import safety | Passed | Deep merge, duplicate IDs, owner/staff username collision, staff-role preservation, credential stripping, malformed collection rejection |
+| Durability | Passed | Client identity and business/employee records survived a full server restart; revision remained monotonic with login audit writes |
+| Transaction hardening | Passed | Concurrent first-run setup created exactly one owner; malformed employee identifiers returned controlled 400 responses; imported-staff activation required a password before login succeeded |
+| Account identity | Passed | Typed owner/staff sessions, ambiguous legacy fail-closed behavior, duplicate employee ID rejection, invalid staff role rejection, and owner-ID employee collision received only cashier privileges |
 
-Additional checks passed:
+Additional API checks confirmed that malformed backups return controlled 400 responses rather than server crashes and that generic workspace commits cannot inject new held-sale prices. Account and employee writes re-resolve the current session inside their serialized transaction, so queued requests cannot rely on stale role or disabled-state snapshots. New sessions carry an explicit owner/employee account type; ambiguous IDs and non-staff roles fail closed.
 
-- Prospective demo-load conflict rejection and rollback.
-- Remove Demo Data versus Clear All Data separation, including stale demo metadata cleanup.
-- Genuine-record preservation and genuine-to-demo dependency blocking.
-- 390px viewport checks for Dashboard, Business Profile, Settings, POS, Products, and Reports: no horizontal overflow.
-- Password recovery with the shared visibility toggle and successful sign-in using the new password.
-- SVG logo upload converted to optimized raster data, alongside the existing PNG/JPG/WebP path.
-- JavaScript syntax checks for all `js/` files and `scripts/build.mjs`.
+## Browser-script verification (jsdom)
 
-## Demo data verification
+The following suites ran against the built application and real API server:
 
-The optional dataset produced 15 required categories and 44 products (162 marked records in the verified load). Checks confirmed:
+| Suite | Result | Coverage |
+|---|---:|---|
+| DOM smoke | Passed | Login, shell, server snapshot, zero browser-storage writes, offline lock |
+| DOM workflows | Passed | Module rendering and product/customer/supplier/expense/cash/inventory/purchase/receive/POS transactions; zero storage writes |
+| POS held/resume | Passed | Hold, resume, checkout, stock deduction, held-row replacement, zero storage writes |
+| Migration helper | Passed | On-demand inspection, recursive sanitization, checksum verification, password confirmation, server import, disabled imported staff, unchanged legacy keys, zero storage writes |
+| Migration UI | Passed | Settings data tab, detected legacy data, confirmation dialog, server migration, unchanged legacy credentials, zero storage writes |
+| Outage/recovery | Passed | Heartbeat lock, no storage fallback, authorized revalidation and shell recovery |
 
-- Required product fields, SKU/barcode, category relationships, expiry/batch details, and realistic sample contacts.
-- Stock movements reconcile to product stock; no negative stock.
-- Invoice subtotal, tax, total, customer balances, and supplier balances reconcile with application calculations.
-- Every generated record carries the demo dataset ownership marker.
-- Duplicate loading is blocked; removal preserves independent genuine records and blocks when genuine dependencies conflict.
-- Dashboard, POS, inventory, purchasing, sales, returns, cash, expenses, and reports render with the dataset.
+## Real Chromium verification
 
-## Build and packaging
+Real headless **Chromium 158.0.8127.0** was launched through Playwright using an npm-packaged Chromium binary; no Playwright CDN browser download was required. Both real-browser suites passed:
 
-- `npm run build` completed successfully with the dependency-free Node build script.
-- The build produced 27 static files plus `build-manifest.json`; all local HTML asset references were validated.
-- Source ZIP integrity passed with 33 files; extraction to a separate directory passed.
-- The extracted source completed `npm run build`, producing the validated static `dist/` output.
-- The extracted production build passed a browser smoke test covering setup/login, demo loading, and dashboard artwork.
+- **Real-browser smoke:** owner login, HttpOnly session cookie not exposed to `document.cookie`, zero browser-storage writes, POS checkout, offline lock, and server recovery.
+- **Real-browser migration:** sanitized legacy payload, Settings migration dialog, current-password confirmation, disabled imported staff, unchanged legacy keys, and zero runtime storage writes.
 
-QA scripts, screenshots, downloaded backups, CSV exports, caches, dependencies, and temporary files are QA artifacts only and are excluded from the source ZIP. No real credentials or secrets are included.
+Firefox and Safari were not available in the sandbox, so no Firefox/Safari result is claimed. The Chromium tests used temporary QA dependencies outside the repository; they are not runtime dependencies of GroceryPOS.
+
+## Operational notes
+
+- Tests used isolated usernames and data files under `/tmp`; no real customer or production credentials are included.
+- The JSON store was tested with a single Node writer process. Multi-process/shared-storage deployment requires a separate transactional store design.
+- Real-browser verification covered Chromium only; responsive layout, printing, and physical payment hardware were not hardware-tested.

@@ -2,8 +2,9 @@
 .env
 .env.*
 
-# Generated output and dependencies
+# Generated output, runtime data, and dependencies
 dist/
+data/
 node_modules
 
 # QA artifacts and caches (kept out of source archives)

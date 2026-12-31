@@ -1,143 +1,143 @@
 # GroceryPOS deployment and operations guide
 
-GroceryPOS v1.1.0 is a static, offline-first web application. It has no backend, database, API, or third-party runtime dependency. The browser stores each business workspace in `localStorage` and requires no external service.
+GroceryPOS v2.0.0 is an **online-only, server-authoritative** application. The browser receives authorized snapshots from a Node API; it does not persist accounts, sessions, or business records in `localStorage`, `sessionStorage`, IndexedDB, or a service worker.
 
-## 1. Choose a deployment method
+## 1. Requirements and deployment choice
 
-### Local or LAN preview
+- Node.js 18 or newer.
+- A same-origin HTTP server for both the frontend and `/api/*` routes.
+- HTTPS for production use and Secure session cookies.
+- Durable storage for the server data file (or a separately implemented durable store adapter).
+- A single Node writer process for the included JSON store. Multiple writers require a shared transactional store; do not run independent JSON-store processes against one file.
 
-From the folder containing `index.html`:
+The included server is intended for self-hosting, a VPS, a container with a persistent volume, or another Node host that supports long-lived processes. **Static-only hosting is not supported.** In particular, the former Vercel static configuration was removed because Vercel static output cannot provide the required API, HttpOnly sessions, or durable persistence. Do not upload only `dist/` to a static host.
 
-```bash
-python3 -m http.server 4173 --bind 0.0.0.0
-```
+## 2. Local or LAN preview
 
-Then open `http://localhost:4173` on the computer running the server. Other devices on the network can use the server's LAN address, for example `http://192.168.1.20:4173`.
-
-Use HTTPS rather than plain HTTP for a shared or production deployment. Web Crypto, used for PBKDF2 password hashing, requires a secure context in supported browsers; `localhost` is normally treated as secure, while a plain-HTTP LAN address may not be.
-
-### Production build
-
-With Node.js 18 or newer, run:
+From the repository root:
 
 ```bash
 npm run build
+GROCERYPOS_DATA_FILE="$PWD/data/grocerypos.json" PORT=4173 npm start
 ```
 
-The build uses only Node built-in modules. It copies `index.html`, `css/`, `js/`, and `docs/` to `dist/`, checks every local asset referenced by `index.html`, and writes a file manifest. QA screenshots, backups, CSV exports, caches, dependencies, and temporary files are not build inputs.
+Open `http://localhost:4173`. Other devices can use the host's LAN address, but plain HTTP is appropriate only for a trusted development network. Use HTTPS for shared or production use.
 
-### Static hosting and Vercel
+`npm start` serves `dist/` and the API. If `dist/index.html` is absent, the server has a restricted no-build frontend fallback for `index.html`, `css/`, `js/`, and `docs/`; it never serves server source, runtime data, dotfiles, or other repository files. Building first is recommended.
 
-Upload the contents of `dist/` to a static HTTPS host. For Vercel, the included `vercel.json` runs `npm run build` and publishes `dist/`. The source folder can also be uploaded directly to hosts that serve static files without a build step.
+A Python or other static HTTP server is not a substitute: it cannot handle login, snapshots, transactions, or backup APIs.
 
-A typical production structure is:
+## 3. Production build and process configuration
 
-```text
-your-site/
-  index.html
-  build-manifest.json
-  css/styles.css
-  js/...
-  docs/DEPLOYMENT.md
+```bash
+npm run build
+GROCERYPOS_DATA_FILE=/var/lib/grocerypos/grocerypos.json \
+PORT=4173 HOST=0.0.0.0 npm start
 ```
 
-If the app is hosted under a subpath, keep all relative asset paths and serve the whole folder at that subpath. Avoid changing the document's origin after users have created data: browser storage is isolated by protocol, host, and port.
+Configuration:
 
-## 2. First setup
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `4173` | HTTP listening port |
+| `HOST` | `0.0.0.0` | Listening interface; use a specific interface behind a firewall if desired |
+| `GROCERYPOS_DATA_FILE` | `data/grocerypos.json` | Durable JSON data location |
+| `GROCERYPOS_SECURE_COOKIE` | `false` | Set to `true` when HTTPS terminates at the app and forwarded-proto detection is not available |
 
-1. Open the deployed site in a current Chromium, Firefox, or Safari browser.
+The data directory is ignored by Git. Create it with restrictive permissions and include it in the host's durable backup policy. The JSON file contains business data, password hashes, and hashed session tokens; it is more sensitive than an exported business backup.
+
+For a reverse proxy, preserve the original `Host` and `Origin` headers and forward cookies and the `X-GroceryPOS-Request` header. The API rejects cross-origin mutations and mutations without that same-origin request header. Configure HTTPS at the proxy or app; do not disable cookie security merely to make a proxy work.
+
+## 4. First setup
+
+1. Open the deployed site in a current browser.
 2. On **Welcome**, choose **Continue**.
-3. Enter only **Owner Name**, **Username**, and **Password** on the second screen, then choose **Continue**.
-4. Sign in with the administrator username and password on the login screen.
-5. Open **Business Profile** to add the store name, contact details, description, currency, tax, receipt settings, and an optimized logo.
-6. Add products, categories, suppliers, and customers before entering transactions.
+3. Enter **Owner Name**, **Username**, and **Password**, then choose **Continue**.
+4. Sign in with the owner username and password.
+5. Open **Business Profile** to add the store name, contact details, currency, tax, receipt settings, and logo.
+6. Add categories, products, suppliers, and customers before entering transactions.
 
-Setup does not request business details and does not sign the owner directly into the app. No demo records are inserted automatically. Test records created during QA are not part of this application or its source ZIP.
+Setup is available only while no owner account exists. It does not insert demo records or sign the owner in automatically.
 
-## 3. Optional demo data
+## 5. Optional demo data
 
-Open **Settings → Data & Security → Demo Data Management**. The initial state is **Not loaded**. Only the owner or an administrator can use **Load Demo Data**, and a confirmation dialog is required.
+Open **Settings → Data & Security → Demo Data Management**. Only the owner or an administrator can load or remove the marked Pakistani grocery dataset, and both actions require confirmation and a server transaction.
 
-The dataset uses the 15 requested Pakistani grocery categories and clearly marked sample records. Products include SKU/barcode, category, cost/price, stock, unit, minimum stock, tax, expiry, and batch details. Suppliers, customers, purchases, sales, payments, expenses, movements, and adjustments use realistic sample values and the application's own ledger calculations. Sample contacts contain demo labels and `example.com` addresses; they are not genuine accounts.
+The panel displays loaded state, record counts, and last-loaded date. Duplicate loading is blocked. **Remove Demo Data** preserves genuine records and is blocked when a genuine record depends on demo data. **Remove Demo Data** and **Clear All Data** are separate operations. Clear All Data also removes stale demo metadata.
 
-The panel displays loaded state, record counts, and last-loaded date. Duplicate loading is blocked. **Remove Demo Data** requires confirmation and removes only records marked with the demo dataset identifier. Genuine records are preserved. If a genuine record depends on a demo record, removal is blocked and an explanation is shown instead of deleting data. **Remove Demo Data** and **Clear All Data** are separate operations. Clear All Data also removes stale demo metadata.
+## 6. Server storage, snapshots, and recovery
 
-## 4. Storage and recovery
+### Authorized snapshots
 
-### What is stored locally
+After login, the browser keeps the latest authorized snapshot in memory only. Every protected operation requires a valid server session. Workspace writes include a base revision; a stale revision is rejected rather than overwriting another session's changes. If the server or session cannot be validated, the UI locks and clears the in-memory snapshot. There is no offline queue or browser-data fallback.
 
-Data is namespaced under browser `localStorage` keys beginning with:
-
-- `gpstore_v1_clients` — local account metadata and password verification data.
-- `gpstore_v1_session` — the current browser session.
-- `gpstore_v1_ws_<clientId>` — one business workspace, including its records and settings.
-
-Clearing site data, using a private window, changing browsers, or using another device does not migrate this data. Browser storage is not a substitute for an external backup.
+The session cookie is `HttpOnly` and `SameSite=Strict`; the server stores only a SHA-256 hash of the session token. Sessions expire after eight hours. Passwords are verified and hashed on the server with PBKDF2-SHA256, random salts, and 120,000 iterations.
 
 ### Export a backup
 
-Open **Settings → Data & Security → Export JSON Backup**. Keep the downloaded JSON file in a safe location. A backup contains business settings and workspace records, including any marked demo records, but employee password hashes and salts are removed.
+Open **Settings → Data & Security → Export JSON Backup**. Users need export permission or settings-management permission. The file contains business settings and workspace records, including marked demo records, but credential-like fields and session material are removed.
 
-The backup includes an `fnv1a32` integrity checksum. The checksum detects accidental damage or modification; it is not encryption and does not replace access control. The exported file can contain sensitive business and customer information, so store it securely.
+The backup includes an `fnv1a32` integrity checksum. The checksum detects accidental damage or modification; it is not encryption and does not replace access control. Store exported files securely because they can contain sensitive customer and business information.
+
+For full disaster recovery, also back up the durable server data file securely. An exported workspace backup does not contain server account credentials or active sessions.
 
 ### Restore a backup
 
-Choose **Restore from JSON**, select the file, and then choose **merge** or **replace** before confirming.
+Choose **Restore from JSON**, select a file, and choose **merge** or **replace** before confirming. Import requires import permission or settings-management permission.
 
-- **Merge** adds records with IDs that are not already present. Existing records are not overwritten.
-- **Replace** replaces the business workspace with the backup contents. Current employee credentials are preserved by matching employee IDs where possible; the local owner account is not replaced by backup client metadata.
-
-Invalid formats, unknown workspace sections, invalid collections, or checksum mismatches are rejected before a write. Make a fresh export before replacing data.
+- **Merge** recursively merges settings, adds records whose IDs are not already present, and does not overwrite existing records. Duplicate IDs within an import are also skipped.
+- **Replace** replaces the business workspace with the backup contents. A fresh server export is strongly recommended first.
+- Existing staff keep their server usernames, roles, permissions, disabled state, and credentials. Newly imported staff start disabled until an administrator sets a password. Role and access changes must use the employee-management API.
+- Invalid formats, unknown sections, malformed collections, or checksum mismatches are rejected before a write.
 
 ### Clear All Data
 
-**Settings → Data & Security → Clear All Data** requires the current owner password and a confirmation phrase. It removes business records while retaining business settings and staff login profiles. Export a backup first; this operation cannot be undone from the app.
+**Settings → Data & Security → Clear All Data** requires settings-management permission, the current authenticated user's password, and the phrase `CLEAR`. It removes business records while retaining business settings and staff login profiles. Export a backup first; this operation cannot be undone from the app.
 
-## 5. Accounts and permissions
+### Legacy browser-data migration
 
-The application supports a local administrator account and staff employee profiles with administrator, manager, cashier, inventory, or custom roles. Passwords are hashed with PBKDF2-SHA256, a random per-account salt, and 120,000 iterations.
+Use **Settings → Data & Security → Existing Browser Data** to inspect old `gpstore_v1_*` data on demand. Migration requires an authorized server session, import permission, the current server password, and confirmation. Credential fields are sanitized before download or import. Merge is the safe default; Replace requires additional confirmation.
 
-This is local account management, not a server identity system:
+The original legacy browser keys are not silently deleted or rewritten. Newly imported staff start disabled. See the README migration section for the complete contract.
 
-- Accounts and sessions are available only in the browser where they were created.
-- There is no email delivery, identity provider, password reset service, or cloud synchronization.
-- Password recovery requires the current password. It does not claim to verify email ownership.
-- A staff member must not share a device or browser profile with another user if separate audit identity matters.
+## 7. Accounts and permissions
 
-This version is intended for browser-local, single-device use; it does not synchronize accounts or data between devices.
+The server supports owner, manager, cashier, inventory, and custom roles. Permissions are checked again on every protected API operation; hiding a button is not the security boundary. Disabling or removing a staff account revokes that user's sessions.
 
-## 6. Payments, cash, and accounting
+Password recovery requires the current password and does not claim to verify email ownership. There is no email delivery, identity provider, password-reset service, or cloud synchronization. Use individual staff accounts rather than sharing a device identity when audit attribution matters.
+
+## 8. Payments, cash, and accounting
 
 Cash, card, bank, and wallet options are manual ledger classifications. The app does not connect to a payment processor, bank, cash drawer, tax authority, or accounting platform.
 
-Physical-cash reports include entries whose method is cash (or missing on older records). Card, bank, and wallet entries remain available for audit but do not change the calculated physical drawer position. Reconcile shifts with an actual counted amount and review any difference before relying on the totals.
+Physical-cash reports include entries whose method is cash (or missing on older records). Card, bank, and wallet entries remain available for audit but do not change the calculated physical drawer position. Reconcile shifts with an actual counted amount and review differences before relying on totals.
 
 Sale returns can reduce an outstanding balance and refund the previously paid remainder. Equal-value exchanges require replacement items whose value matches the returned items and create a paid replacement invoice. Cancellation is blocked after a return to prevent duplicate stock or payment reversals.
 
-Reports are operational summaries, not certified financial, tax, or audit reports. Confirm rounding, tax treatment, and accounting requirements with your accountant or tax advisor.
+Reports are operational summaries, not certified financial, tax, or audit reports. Confirm rounding, tax treatment, and accounting requirements with an accountant or tax advisor.
 
-## 7. Printing, logos, and barcodes
+## 9. Printing, logos, and barcodes
 
-- Use the receipt or report print button and choose your printer or PDF destination in the browser print dialog.
+- Use the receipt or report print button and choose a printer or PDF destination in the browser print dialog.
 - Print layout and paper size depend on the browser and printer driver.
-- Business logo uploads support browser images including PNG, JPG, WebP, GIF, and SVG. Uploads are converted, resized, and compressed locally to optimized raster data; the logo appears on the dashboard and printable receipts when enabled.
-- The dashboard contains one lightweight inline grocery illustration and makes no external artwork requests.
+- Logo uploads are converted, resized, and compressed locally before being sent to the server.
 - Product and invoice barcodes use an embedded CODE128 encoder; no external barcode service is needed.
 - A USB/Bluetooth scanner that acts as a keyboard can be used by focusing the POS search field and scanning a barcode followed by Enter.
 
-## 8. Security and operational checklist
+## 10. Security and operational checklist
 
 Before using the app for a live store:
 
-1. Deploy over HTTPS from a trusted source.
-2. Use a unique administrator password and review staff roles.
+1. Deploy the Node app over HTTPS from a trusted source.
+2. Use a unique owner password and review staff roles.
 3. Disable or remove staff access when it is no longer needed.
-4. Export backups regularly and test restoring one in a separate browser profile.
-5. Keep the browser and operating system updated.
-6. Do not store sensitive credentials in exported backups, environment files, or source archives.
-7. Test a small set of sales, payments, returns, and reports before processing a full day.
-8. Keep backups and device security up to date for this browser-local deployment.
+4. Keep the durable data file and exported backups in secure, tested backup routines.
+5. Test a restore and a server restart before relying on the deployment.
+6. Keep Node, the host, the reverse proxy, and browsers updated.
+7. Do not store credentials in source archives, public data directories, or exported backups.
+8. Test sales, payments, returns, reports, migration, and an outage/recovery cycle before processing a full day.
+9. Use one JSON-store writer process; do not scale independent writers against the same file.
 
-## 9. Version
+## 11. Version and verification
 
-GroceryPOS **v1.1.0**. The application is self-contained and can be run directly from the source files after extracting them and serving them over HTTP or HTTPS, or deployed from the verified `dist/` build.
+GroceryPOS **v2.0.0**. See [`../TESTING.md`](../TESTING.md) for the checks actually run in this workspace, including the distinction between jsdom tests and real-browser verification.

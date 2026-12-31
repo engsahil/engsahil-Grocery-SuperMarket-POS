@@ -94,7 +94,7 @@
         select.value = ""; renderReplacement();
       };
 
-      m.body.querySelector("#retSave").onclick = () => {
+      m.body.querySelector("#retSave").onclick = async () => {
         const sale = DB.getRecord("sales", m.body.querySelector("#retSale").value); if (!sale) return;
         const returnType = m.body.querySelector("#retType").value;
         const reason = m.body.querySelector("#retReason").value;
@@ -157,36 +157,40 @@
             type: "sale", status: "completed", cashier: global.Auth.currentUser().name, note: "Equal-value exchange for " + sale.ref,
             exchangeFor: sale.id, returnedAmount: 0, refundedAmount: 0, creditApplied: 0, createdAt: now,
           };
-          Object.entries(deltas).forEach(([productId, delta]) => {
-            if (!delta) return;
-            const product = DB.getRecord("products", productId);
-            DB.update("products", productId, { stock: Core.num(product.stock) + delta });
-            DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId, productName: product.name, type: delta > 0 ? "return" : "sale", qty: delta, reason: (delta > 0 ? "Exchange return " : "Exchange sale ") + (delta > 0 ? ref : replacementRef), ref: delta > 0 ? ref : replacementRef, by: global.Auth.currentUser().name, createdAt: now });
-          });
-          DB.insert("sales", replacementSale);
-          DB.insert("returns", { id: DB.uid("ret"), ref, type: "sales", saleRef: sale.ref, saleId: sale.id, items, amount, cashRefund: 0, refundedAmount: 0, creditApplied: 0, method, reason, returnType, replacementSaleId: replacementSale.id, replacementRef: replacementSale.ref, replacementAmount, date: now, by: global.Auth.currentUser().name, createdAt: now });
-          if (sale.customerId) Core.recalcCustomer(sale.customerId);
-          DB.logActivity("returns", "Processed equal-value exchange " + ref + " for " + sale.ref + " (" + Core.money(amount) + ")");
+          await DB.transaction(() => {
+            Object.entries(deltas).forEach(([productId, delta]) => {
+              if (!delta) return;
+              const product = DB.getRecord("products", productId);
+              DB.update("products", productId, { stock: Core.num(product.stock) + delta });
+              DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId, productName: product.name, type: delta > 0 ? "return" : "sale", qty: delta, reason: (delta > 0 ? "Exchange return " : "Exchange sale ") + (delta > 0 ? ref : replacementRef), ref: delta > 0 ? ref : replacementRef, by: global.Auth.currentUser().name, createdAt: now });
+            });
+            DB.insert("sales", replacementSale);
+            DB.insert("returns", { id: DB.uid("ret"), ref, type: "sales", saleRef: sale.ref, saleId: sale.id, items, amount, cashRefund: 0, refundedAmount: 0, creditApplied: 0, method, reason, returnType, replacementSaleId: replacementSale.id, replacementRef: replacementSale.ref, replacementAmount, date: now, by: global.Auth.currentUser().name, createdAt: now });
+            if (sale.customerId) Core.recalcCustomer(sale.customerId);
+            DB.logActivity("returns", "Processed equal-value exchange " + ref + " for " + sale.ref + " (" + Core.money(amount) + ")");
+          }, { intent: "sale_return" });
           UI.toast("Exchange processed and replacement invoice " + replacementRef + " created.", "success"); m.close(); draw(); return;
         }
 
         const currentBalance = Core.saleBalance(sale);
         const creditApplied = round2(Math.min(amount, currentBalance));
         const refundedAmount = round2(Math.max(0, amount - creditApplied));
-        items.forEach((it) => {
-          const product = DB.getRecord("products", it.productId);
-          DB.update("products", product.id, { stock: Core.num(product.stock) + it.qty });
-          DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId: product.id, productName: product.name, type: "return", qty: it.qty, reason: "Return " + ref, ref, by: global.Auth.currentUser().name, createdAt: now });
-        });
-        DB.insert("returns", { id: DB.uid("ret"), ref, type: "sales", saleRef: sale.ref, saleId: sale.id, items, amount, cashRefund: refundedAmount, refundedAmount, creditApplied, method, reason, returnType: "refund", date: now, by: global.Auth.currentUser().name, createdAt: now });
-        if (refundedAmount > 0) DB.insert("cash", { id: DB.uid("cash"), type: "expense", amount: refundedAmount, method, saleId: sale.id, saleRef: sale.ref, returnRef: ref, note: "Refund " + ref, ref, date: now, by: global.Auth.currentUser().name, createdAt: now });
-        Core.refreshSale(sale.id);
-        if (sale.customerId) {
-          const customer = DB.getRecord("customers", sale.customerId);
-          if (customer && method === "store_credit" && refundedAmount > 0) DB.update("customers", customer.id, { storeCredit: Core.num(customer.storeCredit) + refundedAmount });
-          Core.recalcCustomer(sale.customerId);
-        }
-        DB.logActivity("returns", "Processed sale refund " + ref + " for " + sale.ref + " (" + Core.money(amount) + ")");
+        await DB.transaction(() => {
+          items.forEach((it) => {
+            const product = DB.getRecord("products", it.productId);
+            DB.update("products", product.id, { stock: Core.num(product.stock) + it.qty });
+            DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId: product.id, productName: product.name, type: "return", qty: it.qty, reason: "Return " + ref, ref, by: global.Auth.currentUser().name, createdAt: now });
+          });
+          DB.insert("returns", { id: DB.uid("ret"), ref, type: "sales", saleRef: sale.ref, saleId: sale.id, items, amount, cashRefund: refundedAmount, refundedAmount, creditApplied, method, reason, returnType: "refund", date: now, by: global.Auth.currentUser().name, createdAt: now });
+          if (refundedAmount > 0) DB.insert("cash", { id: DB.uid("cash"), type: "expense", amount: refundedAmount, method, saleId: sale.id, saleRef: sale.ref, returnRef: ref, note: "Refund " + ref, ref, date: now, by: global.Auth.currentUser().name, createdAt: now });
+          Core.refreshSale(sale.id);
+          if (sale.customerId) {
+            const customer = DB.getRecord("customers", sale.customerId);
+            if (customer && method === "store_credit" && refundedAmount > 0) DB.update("customers", customer.id, { storeCredit: Core.num(customer.storeCredit) + refundedAmount });
+            Core.recalcCustomer(sale.customerId);
+          }
+          DB.logActivity("returns", "Processed sale refund " + ref + " for " + sale.ref + " (" + Core.money(amount) + ")");
+        }, { intent: "sale_return" });
         UI.toast("Sale refund processed.", "success"); m.close(); draw();
       };
     }
@@ -207,7 +211,7 @@
         m.body.querySelector("#purRetItems").innerHTML = `<div class="table-wrap mt-2"><table class="tbl"><thead><tr><th>Product</th><th class="t-right">Received</th><th class="t-right">Already returned</th><th class="t-right">Return qty</th><th class="t-right">Cost</th></tr></thead><tbody>${po.items.map((it, i) => `<tr><td>${Core.escapeHtml(it.name)}</td><td class="t-right">${Core.num(it.received)}</td><td class="t-right">${Core.num(prior[it.productId])}</td><td class="t-right"><input class="input" type="number" step="0.01" min="0" max="${Math.max(0, Core.num(it.received) - Core.num(prior[it.productId]))}" value="0" data-pi="${i}" style="width:85px;display:inline-block"></td><td class="t-right">${Core.money(it.cost)}</td></tr>`).join("")}</tbody></table></div>`;
       }
       renderPO(initial.id); m.body.querySelector("#purRetPO").onchange = (e) => renderPO(e.target.value);
-      m.body.querySelector("#purRetSave").onclick = () => {
+      m.body.querySelector("#purRetSave").onclick = async () => {
         const po = DB.getRecord("purchases", m.body.querySelector("#purRetPO").value); if (!po) return;
         const method = m.body.querySelector("#purRetMethod").value, reason = m.body.querySelector("#purRetReason").value;
         const prior = priorQuantities("poId", po.id), items = [];
@@ -225,24 +229,26 @@
         const amount = round2(items.reduce((s, it) => s + it.total, 0));
         const oldBalance = Core.num(po.balance), applied = Math.min(amount, oldBalance), refundDue = round2(amount - applied);
         const ref = DB.nextRef("PRTRN", "returns", "ref"), now = new Date().toISOString();
-        items.forEach((it) => {
-          const p = DB.getRecord("products", it.productId);
-          DB.update("products", p.id, { stock: Core.num(p.stock) - it.qty });
-          DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId: p.id, productName: p.name, type: "purchaseReturn", qty: -it.qty, reason: "Purchase return " + ref, ref, by: global.Auth.currentUser().name, createdAt: now });
-        });
-        const returnedAmount = Core.num(po.returnedAmount) + amount;
-        const updatedItems = po.items.map((it) => ({ ...it, returned: Core.num(prior[it.productId]) + (items.find((x) => x.productId === it.productId) || { qty: 0 }).qty }));
-        const allReturned = updatedItems.length > 0 && updatedItems.every((it) => Core.num(it.received) > 0 && Core.num(it.received) - Core.num(it.returned) <= 0.001);
-        const allOrderedReceived = updatedItems.every((it) => Core.num(it.received) >= Core.num(it.qty));
-        DB.update("purchases", po.id, { items: updatedItems, returnedAmount, balance: Math.max(0, Core.num(po.total) - Core.num(po.paid) - returnedAmount), status: allReturned ? "returned" : allOrderedReceived ? "received" : "partial" });
-        DB.insert("returns", { id: DB.uid("ret"), ref, type: "purchase", poRef: po.ref, poId: po.id, supplierId: po.supplierId, items, amount, applied, refundDue, refundedAmount: refundDue, method, reason, date: now, by: global.Auth.currentUser().name, createdAt: now });
-        if (refundDue > 0 && method === "credit") {
-          const supplier = DB.getRecord("suppliers", po.supplierId); if (supplier) DB.update("suppliers", supplier.id, { creditBalance: Core.num(supplier.creditBalance) + refundDue });
-        } else if (refundDue > 0) {
-          DB.insert("cash", { id: DB.uid("cash"), type: "in", amount: refundDue, method, supplierId: po.supplierId, returnRef: ref, note: "Supplier refund " + ref, ref, date: now, by: global.Auth.currentUser().name, createdAt: now });
-        }
-        DB.listColl("suppliers").forEach((s) => Core.recalcSupplier(s.id));
-        DB.logActivity("purchase", "Processed purchase return " + ref + " for " + po.ref + " (" + Core.money(amount) + ")");
+        await DB.transaction(() => {
+          items.forEach((it) => {
+            const p = DB.getRecord("products", it.productId);
+            DB.update("products", p.id, { stock: Core.num(p.stock) - it.qty });
+            DB.insert("stockMovements", { id: DB.uid("sm"), date: now, productId: p.id, productName: p.name, type: "purchaseReturn", qty: -it.qty, reason: "Purchase return " + ref, ref, by: global.Auth.currentUser().name, createdAt: now });
+          });
+          const returnedAmount = Core.num(po.returnedAmount) + amount;
+          const updatedItems = po.items.map((it) => ({ ...it, returned: Core.num(prior[it.productId]) + (items.find((x) => x.productId === it.productId) || { qty: 0 }).qty }));
+          const allReturned = updatedItems.length > 0 && updatedItems.every((it) => Core.num(it.received) > 0 && Core.num(it.received) - Core.num(it.returned) <= 0.001);
+          const allOrderedReceived = updatedItems.every((it) => Core.num(it.received) >= Core.num(it.qty));
+          DB.update("purchases", po.id, { items: updatedItems, returnedAmount, balance: Math.max(0, Core.num(po.total) - Core.num(po.paid) - returnedAmount), status: allReturned ? "returned" : allOrderedReceived ? "received" : "partial" });
+          DB.insert("returns", { id: DB.uid("ret"), ref, type: "purchase", poRef: po.ref, poId: po.id, supplierId: po.supplierId, items, amount, applied, refundDue, refundedAmount: refundDue, method, reason, date: now, by: global.Auth.currentUser().name, createdAt: now });
+          if (refundDue > 0 && method === "credit") {
+            const supplier = DB.getRecord("suppliers", po.supplierId); if (supplier) DB.update("suppliers", supplier.id, { creditBalance: Core.num(supplier.creditBalance) + refundDue });
+          } else if (refundDue > 0) {
+            DB.insert("cash", { id: DB.uid("cash"), type: "in", amount: refundDue, method, supplierId: po.supplierId, returnRef: ref, note: "Supplier refund " + ref, ref, date: now, by: global.Auth.currentUser().name, createdAt: now });
+          }
+          DB.listColl("suppliers").forEach((s) => Core.recalcSupplier(s.id));
+          DB.logActivity("purchase", "Processed purchase return " + ref + " for " + po.ref + " (" + Core.money(amount) + ")");
+        }, { intent: "purchase_return" });
         UI.toast("Purchase return processed.", "success"); m.close(); draw();
       };
     }
